@@ -2,9 +2,15 @@
 // =====================================================================================
 //  NoteHooks: the manual note editor as seen by the tuning engines.
 //
-//  AUDIO THREAD (via polytune::PitchHooks, lock-free, allocation-free):
-//    onDetected()     -> pushes the frame into the capture ring while captureArmed is true
-//    overrideTarget() -> looks up the published override table (atomic pointer, O(log n))
+//  AUDIO THREAD (lock-free, allocation-free):
+//    onDetected()     -> (PitchHooks) pushes the frame (pitches + amplitudes) into the capture
+//                        ring while captureArmed is true
+//    overrideTarget() -> (PitchHooks) looks up the published override table (atomic pointer,
+//                        O(log n))
+//    onInputAudio()   -> called by the plugin with the channel-0 INPUT block (before tuning)
+//                        while the transport plays; decimates it into 1 ms min/max peak bins
+//                        (absolute host-time grid) and pushes them into the waveform ring
+//                        while captureArmed is true
 //  MESSAGE THREAD:
 //    pump()           -> drains the ring into the NoteSession, re-segments (throttled),
 //                        publishes a new table when notes/edits changed, frees retired tables
@@ -12,7 +18,8 @@
 //
 //  Only ONE engine instance may report onDetected (it is a single-producer ring and the
 //  frames of two channels would interleave). For stereo, pass `*this` to the channel that
-//  captures and overrideOnly() to the others.
+//  captures and overrideOnly() to the others. onDetected and onInputAudio must be called
+//  from the same (audio) thread: each feeds its own single-producer ring.
 // =====================================================================================
 #include "../dsp/TunerParams.h"
 #include "NoteSession.h"
@@ -28,10 +35,12 @@ namespace polytune::notes {
 class NoteHooks : public polytune::PitchHooks
 {
 public:
-    explicit NoteHooks (size_t captureCapacity = size_t (1) << 16, SegmentationConfig cfg = {})
-        : capture_ (captureCapacity), session_ (cfg), overrideOnly_ (*this)
+    explicit NoteHooks (size_t captureCapacity = size_t (1) << 16, SegmentationConfig cfg = {},
+                        size_t waveCapacity = size_t (1) << 16)
+        : capture_ (captureCapacity), wave_ (waveCapacity), session_ (cfg), overrideOnly_ (*this)
     {
         scratch_.reserve (capture_.capacity());
+        waveScratch_.reserve (wave_.capacity());
         session_.attachStore (&store_);
         session_.publish();
     }
@@ -40,9 +49,19 @@ public:
     std::atomic<bool> overridesEnabled { true };  // global A/B of the manual edits
 
     // ---- audio thread --------------------------------------------------------------------
-    void onDetected (double time, const float* detectedMidi, int count) override
+    void onDetected (double time, const float* detectedMidi, const float* amplitudes, int count) override
     {
-        if (captureArmed.load (std::memory_order_relaxed)) capture_.push (time, detectedMidi, count);
+        if (captureArmed.load (std::memory_order_relaxed)) capture_.push (time, detectedMidi, amplitudes, count);
+    }
+
+    // Channel-0 input block (before tuning), first sample at host time blockStartTime. A bin
+    // that straddles two blocks is completed by the next call; it is emitted when the next
+    // sample falls into another bin, when capture is disarmed, or on a call with
+    // numSamples == 0 (call that when the transport stops, to emit the last partial bin).
+    void onInputAudio (double blockStartTime, const float* data, int numSamples, double sampleRate) noexcept
+    {
+        if (! captureArmed.load (std::memory_order_relaxed)) { wave_.flush(); return; }
+        wave_.process (blockStartTime, data, numSamples, sampleRate);
     }
 
     bool overrideTarget (double time, float detectedMidi, float& targetMidi) const override
@@ -58,6 +77,7 @@ public:
     struct PumpResult
     {
         size_t framesIngested = 0;
+        size_t waveBinsIngested = 0;
         bool segmented = false;   // notes were rebuilt
         bool published = false;   // a new override table went live
         size_t tablesFreed = 0;
@@ -72,7 +92,10 @@ public:
         scratch_.clear();
         r.framesIngested = capture_.drainAll (scratch_);
         if (r.framesIngested > 0) session_.addFrames (scratch_.data(), scratch_.size());
-        if (! captureArmed.load (std::memory_order_relaxed) && capture_.available() == 0) session_.endTake();
+        waveScratch_.clear();
+        r.waveBinsIngested = wave_.drainAll (waveScratch_);
+        if (r.waveBinsIngested > 0) session_.addWaveform (waveScratch_.data(), waveScratch_.size());
+        if (! captureArmed.load (std::memory_order_relaxed) && capture_.available() == 0 && wave_.available() == 0) session_.endTake();
 
         const auto now = std::chrono::steady_clock::now();
         if (session_.hasPendingSegmentation()
@@ -91,8 +114,10 @@ public:
     NoteSession& session() noexcept { return session_; }
     const NoteSession& session() const noexcept { return session_; }
     PitchCapture& capture() noexcept { return capture_; }
+    WaveCapture& waveCapture() noexcept { return wave_; }
     OverrideStore& store() noexcept { return store_; }
     uint64_t droppedFrames() const noexcept { return capture_.overflowCount(); }
+    uint64_t droppedWaveBins() const noexcept { return wave_.overflowCount(); }
 
     double segmentInterval = 0.25; // seconds, see pump()
 
@@ -105,10 +130,12 @@ private:
     };
 
     PitchCapture capture_;
+    WaveCapture wave_;
     OverrideStore store_;
     NoteSession session_;
     OverrideOnly overrideOnly_;
     std::vector<CaptureFrame> scratch_;
+    std::vector<WaveBin> waveScratch_;
     std::chrono::steady_clock::time_point lastSegment_ {};
 };
 

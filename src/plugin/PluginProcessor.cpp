@@ -272,6 +272,11 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     transportPlaying.store (playing, std::memory_order_relaxed);
     if (playing) playheadSeconds.store (blockTime, std::memory_order_relaxed);
     params.blockStartTime = blockTime;
+    if (playing)
+        noteHooks.onInputAudio (blockTime, buffer.getReadPointer (0), numSamples, currentRate); // waveform for the note editor
+    else if (wasPlaying)
+        noteHooks.onInputAudio (blockTime, nullptr, 0, currentRate);                           // flush the last partial bin
+    wasPlaying = playing;
 
     wetGain.setTargetValue (getF (apvts, "mix") * 0.01f);
     outGain.setTargetValue (juce::Decibels::decibelsToGain (getF (apvts, "output")));

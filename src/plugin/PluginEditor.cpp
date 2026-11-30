@@ -234,8 +234,8 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     notesTab.onClick = [this] { showNotes (true); };
 
     setResizable (true, true);
-    setResizeLimits (860, 560, 2000, 1400);
-    setSize (980, 640);
+    setResizeLimits (1040, 600, 2400, 1600);
+    setSize (1100, 700);
 }
 
 PolyTuneEditor::~PolyTuneEditor() { setLookAndFeel (nullptr); }

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <new>
 #include <random>
 #include <string>
@@ -94,7 +95,7 @@ static void captureVia (NoteHooks& h, const std::vector<CaptureFrame>& fr, size_
     h.captureArmed = true;
     for (size_t i = 0; i < fr.size(); ++i)
     {
-        h.onDetected (fr[i].time, fr[i].midi, fr[i].count);
+        h.onDetected (fr[i].time, fr[i].midi, fr[i].amp, fr[i].count);
         if (i % pumpEvery == pumpEvery - 1) h.pump();
     }
     h.captureArmed = false;
@@ -160,12 +161,15 @@ static void testCaptureRing()
     PitchCapture c (1 << 16);
     float m[10] = { 60, NAN, 61, INFINITY, 62, 63, 64, 65, 66, 67 };
     tlAudio = true;
-    for (int i = 0; i < 70000; ++i) c.push (i * 0.001, m, 10);
+    float a[10] = { 0.5f, 0.1f, 0.25f, 0.1f, NAN, -1.0f, 0.1f, 0.1f, 0.1f, 0.1f };
+    for (int i = 0; i < 70000; ++i) c.push (i * 0.001, m, (i & 1) ? a : nullptr, 10);
     tlAudio = false;
     CHECK (c.overflowCount() == 70000 - 65536, "overflow %llu", (unsigned long long) c.overflowCount());
     std::vector<CaptureFrame> out;
     c.drainAll (out);
     CHECK (out.size() == 65536 && out[0].count == 8 && out[0].midi[1] == 61.0f && out[0].midi[7] == 67.0f, "drain");
+    CHECK (out[0].amp[0] == 0.0f && out[1].amp[0] == 0.5f && out[1].amp[1] == 0.25f && out[1].amp[2] == 0.0f && out[1].amp[3] == 0.0f && out[1].amp[4] == 0.1f,
+           "amplitudes kept with their pitch, nullptr / NaN / negative -> 0");
     CHECK (out.back().time == 65535 * 0.001, "fifo order");
     CHECK (gAudioAllocs.load() == 0, "allocations on audio thread: %ld", gAudioAllocs.load());
     std::printf ("  ring capacity 65536, overflow counted %llu, filtered NaN/inf\n", (unsigned long long) c.overflowCount());
@@ -266,7 +270,7 @@ static void testChords()
 static bool sameFrame (const CaptureFrame& a, const CaptureFrame& b)
 {
     if (a.time != b.time || a.count != b.count) return false;
-    for (int k = 0; k < a.count; ++k) if (a.midi[k] != b.midi[k]) return false;
+    for (int k = 0; k < a.count; ++k) if (a.midi[k] != b.midi[k] || a.amp[k] != b.amp[k]) return false;
     return true;
 }
 
@@ -358,7 +362,7 @@ static void testEditsSurvive()
     const Note* a = s.findNote (ids[1]); const Note* b = s.findNote (ids[4]); const Note* c = s.findNote (ids[7]);
     CHECK (a && a->state == NoteState::Manual && a->editedPitch == 63.0f, "manual pitch kept after resegmentAll");
     CHECK (b && b->state == NoteState::Bypass, "bypass kept");
-    CHECK (c && c->editedPitch == 59.0f && c->flatten == 0.5f, "flatten kept");
+    CHECK (c && c->editedPitch == 59.0f && c->modScale == 0.5f && c->driftScale == 0.5f, "flatten (scales) kept");
     // re-sing the range of note 4 (same melody, different noise and vibrato phase): edit kept
     Voice again = melody (T0);
     for (NSpec& n : again) n.phase += 0.7f;
@@ -373,7 +377,7 @@ static void testEditsSurvive()
     for (const Note& n : s.notes()) anyBypass = anyBypass || n.state == NoteState::Bypass;
     CHECK (! anyBypass, "no stale bypass");
     a = s.findNote (ids[1]); c = s.findNote (ids[7]);
-    CHECK (a && a->editedPitch == 63.0f && c && c->flatten == 0.5f, "other edits untouched");
+    CHECK (a && a->editedPitch == 63.0f && c && c->modScale == 0.5f, "other edits untouched");
 
     // split / merge
     const Note* n2 = s.findNote (ids[2]);
@@ -396,9 +400,14 @@ static bool sameNotes (const NoteSession& a, const NoteSession& b)
     {
         const Note& x = a.notes()[i]; const Note& y = b.notes()[i];
         if (x.id != y.id || x.voice != y.voice || x.start != y.start || x.end != y.end || x.originalCentre != y.originalCentre
-            || x.editedPitch != y.editedPitch || x.flatten != y.flatten || x.state != y.state || x.curve.size() != y.curve.size()) return false;
+            || x.editedPitch != y.editedPitch || x.modScale != y.modScale || x.driftScale != y.driftScale || x.state != y.state
+            || x.stableStart != y.stableStart || x.stableEnd != y.stableEnd || x.vibratoDepthCents != y.vibratoDepthCents
+            || x.vibratoRateHz != y.vibratoRateHz || x.peakAmp != y.peakAmp
+            || x.curve.size() != y.curve.size() || x.drift.size() != y.drift.size()) return false;
         for (size_t k = 0; k < x.curve.size(); ++k)
-            if (x.curve[k].time != y.curve[k].time || x.curve[k].midi != y.curve[k].midi) return false;
+            if (x.curve[k].time != y.curve[k].time || x.curve[k].midi != y.curve[k].midi || x.curve[k].amp != y.curve[k].amp) return false;
+        for (size_t k = 0; k < x.drift.size(); ++k)
+            if (x.drift[k].time != y.drift[k].time || x.drift[k].midi != y.drift[k].midi || x.drift[k].amp != y.drift[k].amp) return false;
     }
     return true;
 }
@@ -516,9 +525,572 @@ static void testOverride()
     }
 }
 
+// ===========================================================================================
+//  Note analysis: stable region, centre, drift, modulation
+// ===========================================================================================
+
+// One isolated note: a linear scoop (scoopSt semitones below/above, `scoop` s long) into a stable
+// part (vibrato, optionally also riding on the scoop and fall) and a linear fall (fallSt over
+// `fall` s). amp: 50 ms attack, sustain 0.3, decays to 0.09 over the fall.
+struct ScoopSpec { double t0 = 1.0, scoop = 0.12; float scoopSt = -1.5f; double stable = 0.88, fall = 0.10; float fallSt = -2.0f;
+                   float c = 62.0f, vib = 0.30f, rate = 5.5f, phase = 0.0f; bool vibEverywhere = false; bool eased = false; };
+
+static std::vector<CaptureFrame> scoopNote (const ScoopSpec& q, double hop, unsigned seed)
+{
+    std::mt19937 rng (seed);
+    std::normal_distribution<float> nd (0.0f, 0.03f);
+    std::vector<CaptureFrame> out;
+    const double k0 = q.t0 + q.scoop, k1 = k0 + q.stable, tEnd = k1 + q.fall;
+    for (long i = 0;; ++i)
+    {
+        const double t = q.t0 + (double) i * hop;
+        if (t >= tEnd) break;
+        float p = q.c;
+        if (t < k0) { double u = (t - q.t0) / q.scoop; if (q.eased) u = 1 - (1 - u) * (1 - u); p = q.c + q.scoopSt * (float) (1 - u); }
+        else if (t >= k1) p = q.c + q.fallSt * (float) ((t - k1) / q.fall);
+        if (q.vibEverywhere || (t >= k0 && t < k1)) p += q.vib * (float) std::sin (2 * M_PI * q.rate * (t - k0) + q.phase);
+        CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = p + nd (rng);
+        f.amp[0] = (float) (0.3 * std::min (1.0, (t - q.t0) / 0.05) * (t > k1 ? 1.0 - 0.7 * (t - k1) / q.fall : 1.0));
+        out.push_back (f);
+    }
+    return out;
+}
+
+static void testStableRegion()
+{
+    std::printf ("[stable region: scoop + vibrato + fall]\n");
+    // the specified case: 120 ms scoop from -150 c, +-30 c vibrato, 100 ms fall of -200 c
+    for (int variant = 0; variant < 4; ++variant)
+    {
+        ScoopSpec q;
+        q.vibEverywhere = variant & 1;
+        q.phase = 1.3f * (float) variant;
+        const double hop = variant & 2 ? 256.0 / 48000.0 : 128.0 / 44100.0;
+        NoteHooks h;
+        const auto fr = scoopNote (q, hop, 5 + (unsigned) variant);
+        captureVia (h, fr);
+        const auto& ns = h.session().notes();
+        CHECK (ns.size() == 1, "one note (%zu)", ns.size());
+        if (ns.size() != 1) continue;
+        const Note& n = ns[0];
+        const double k0 = q.t0 + q.scoop, k1 = k0 + q.stable;
+        double naive = 0; for (const CaptureFrame& f : fr) naive += f.midi[0]; naive /= (double) fr.size();
+        const double es = 1e3 * (n.stableStart - k0), ee = 1e3 * (n.stableEnd - k1), ec = 100.0 * (n.originalCentre - q.c);
+        std::printf ("  vibrato %s, hop %.2f ms: stableStart %+.1f ms, stableEnd %+.1f ms, centre %+.2f c (plain mean of the note %+.1f c), vibrato %.1f c @ %.2f Hz\n",
+                     q.vibEverywhere ? "everywhere " : "stable only", hop * 1e3, es, ee, ec, 100.0 * (naive - q.c), n.vibratoDepthCents, n.vibratoRateHz);
+        CHECK (std::fabs (es) <= 20 && std::fabs (ee) <= 20, "stable bounds %.1f %.1f ms", es, ee);
+        CHECK (std::fabs (ec) <= 5, "centre %.2f c", ec);
+        CHECK (std::fabs (n.vibratoDepthCents - 30) <= 4 && std::fabs (n.vibratoRateHz - 5.5f) <= 0.15f, "vibrato %.1f c %.2f Hz", n.vibratoDepthCents, n.vibratoRateHz);
+    }
+    // randomised: scoop 60..200 ms of +-0.5..3 st, fall 60..150 ms of -1..-3 st, stable 0.4..1.2 s,
+    // vibrato 0..50 c at 4.5..6.5 Hz (stable only / everywhere), two hop sizes
+    for (int eased = 0; eased < 2; ++eased)
+    {
+        std::mt19937 rng (77);
+        std::uniform_real_distribution<float> U (0, 1);
+        int pass = 0, count1 = 0; const int trials = 200;
+        double worstS = 0, worstE = 0, worstC = 0, worstDev = 0;
+        for (int tr = 0; tr < trials; ++tr)
+        {
+            ScoopSpec q;
+            q.scoop = 0.06 + 0.14 * U (rng);
+            q.scoopSt = (U (rng) < 0.7f ? -1 : 1) * (0.5f + 2.5f * U (rng));
+            q.fall = 0.06 + 0.09 * U (rng);
+            q.fallSt = -(1.0f + 2.0f * U (rng));
+            q.stable = 0.4 + 0.8 * U (rng);
+            q.vib = 0.5f * U (rng); q.rate = 4.5f + 2.0f * U (rng); q.phase = 6.28f * U (rng);
+            q.vibEverywhere = tr % 2 == 1; q.eased = eased != 0;
+            NoteHooks h;
+            captureVia (h, scoopNote (q, tr % 3 == 2 ? 256.0 / 48000.0 : 128.0 / 44100.0, 10 + (unsigned) tr));
+            const auto& ns = h.session().notes();
+            if (ns.size() != 1) continue;
+            ++count1;
+            const Note& n = ns[0];
+            const double k0 = q.t0 + q.scoop, k1 = k0 + q.stable;
+            const double es = 1e3 * (n.stableStart - k0), ee = 1e3 * (n.stableEnd - k1), ec = 100.0 * (n.originalCentre - q.c);
+            const double u = std::clamp ((n.stableStart - q.t0) / q.scoop, 0.0, 1.0);
+            const double dev = 100.0 * std::fabs (q.scoopSt) * (eased ? (1 - u) * (1 - u) : 1 - u);   // true scoop deviation at stableStart
+            worstS = std::max (worstS, std::fabs (es)); worstE = std::max (worstE, std::fabs (ee)); worstC = std::max (worstC, std::fabs (ec)); worstDev = std::max (worstDev, dev);
+            if ((eased ? es <= 20 && dev <= 35 : std::fabs (es) <= 20) && std::fabs (ee) <= 20 && std::fabs (ec) <= 5) ++pass;
+        }
+        if (! eased)
+        {
+            std::printf ("  %d random linear scoop/fall notes: %d one note, %d within 20 ms / 5 c; worst stableStart %.1f ms, stableEnd %.1f ms, centre %.1f c\n",
+                         trials, count1, pass, worstS, worstE, worstC);
+            CHECK (pass >= trials * 97 / 100, "random scoops %d/%d", pass, trials);
+        }
+        else
+        {
+            std::printf ("  %d random EASED (quadratic ease-out) scoops: %d one note, %d with stableStart <= scoop end + 20 ms and true deviation there <= 35 c; worst deviation at stableStart %.1f c, worst centre %.1f c\n",
+                         trials, count1, pass, worstDev, worstC);
+            CHECK (worstC <= 5.0 && pass >= trials * 80 / 100, "eased scoops: centre %.1f, pass %d", worstC, pass);
+        }
+    }
+    // a note without ramps is stable from start to end
+    {
+        ScoopSpec q; q.scoop = 1e-9; q.scoopSt = 0; q.fall = 1e-9; q.fallSt = 0; q.stable = 0.8;
+        NoteHooks h;
+        captureVia (h, scoopNote (q, 128.0 / 44100.0, 3));
+        const auto& ns = h.session().notes();
+        CHECK (ns.size() == 1 && ns[0].stableStart == ns[0].start && ns[0].stableEnd == ns[0].end, "no ramps -> whole note stable");
+    }
+    // nothing stable (a 4-semitone rise and fall, or one continuous 3-semitone glide): the middle 60%
+    for (int shape = 0; shape < 2; ++shape)
+    {
+        Note n; n.start = 1.0; n.end = 1.3;
+        for (double t = 1.0; t < 1.3; t += 0.0029)
+            n.curve.push_back ({ t, shape == 0 ? 60.0f + 4.0f * (float) (1.0 - std::fabs (t - 1.15) / 0.15) : 60.0f + 10.0f * (float) (t - 1.0), 0.1f });
+        analyseNote (n, SegmentationConfig {});
+        CHECK (std::fabs (n.stableStart - 1.06) < 1e-9 && std::fabs (n.stableEnd - 1.24) < 1e-9, "middle 60%% fallback, shape %d (%.3f..%.3f)", shape, n.stableStart, n.stableEnd);
+    }
+}
+
+static float sagTruth (double t, double t0, double t1) { return 62.0f - 0.3f * (float) std::sin (M_PI * (t - t0) / (t1 - t0)); }
+
+static void testDriftModulation()
+{
+    std::printf ("[drift curve, pitch modulation / drift maths]\n");
+    // 1.5 s note at 62 with a slow 30-cent sag and +-40 c vibrato at 5.5 Hz
+    const double t0 = 2.0, t1 = 3.5, hop = 128.0 / 44100.0;
+    std::mt19937 rng (4);
+    std::normal_distribution<float> nd (0.0f, 0.03f);
+    std::vector<CaptureFrame> fr;
+    auto vibT = [&] (double t) { return 0.4f * (float) std::sin (2 * M_PI * 5.5 * (t - t0) + 0.4); };
+    for (double t = t0; t < t1; t += hop)
+    {
+        CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = sagTruth (t, t0, t1) + vibT (t) + nd (rng); f.amp[0] = 0.2f;
+        fr.push_back (f);
+    }
+    NoteHooks h;
+    captureVia (h, fr);
+    NoteSession& s = h.session();
+    CHECK (s.notes().size() == 1, "one note (%zu)", s.notes().size());
+    if (s.notes().size() != 1) return;
+    const Note n = s.notes()[0];
+    double maxErr = 0;
+    for (const PitchPoint& d : n.drift)
+        if (d.time > t0 + 0.1 && d.time < t1 - 0.1) maxErr = std::max (maxErr, 100.0 * std::fabs (d.midi - sagTruth (d.time, t0, t1)));
+    bool uniform = ! n.drift.empty();
+    for (size_t k = 0; k < n.drift.size(); ++k) uniform = uniform && n.drift[k].time == n.drift[0].time + (double) k * kDriftStep;
+    const float meanSag = 62.0f - 0.3f * 2.0f / (float) M_PI;
+    std::printf ("  drift: %zu points every %.0f ms, max error vs the true sag (inner part) %.2f c (vibrato is +-40 c); centre %.2f c from the mean of the sag; vibrato %.1f c @ %.2f Hz\n",
+                 n.drift.size(), kDriftStep * 1e3, maxErr, 100.0 * (n.originalCentre - meanSag), n.vibratoDepthCents, n.vibratoRateHz);
+    CHECK (uniform && n.drift.front().time == n.curve.front().time && n.drift.back().time >= n.curve.back().time - 1e-9, "uniform drift grid");
+    CHECK (maxErr <= 4.0, "drift follows the sag, ignores vibrato (%.2f c)", maxErr);
+    CHECK (std::fabs (n.originalCentre - meanSag) <= 0.05f, "centre");
+    CHECK (std::fabs (n.vibratoDepthCents - 40) <= 4 && std::fabs (n.vibratoRateHz - 5.5f) <= 0.1f, "vibrato depth/rate");
+
+    // edits
+    const uint32_t id = n.id;
+    CHECK (s.setModulation (id, 0.0f) && s.findNote (id)->state == NoteState::Manual && s.findNote (id)->editedPitch == n.originalCentre,
+           "setModulation makes an Auto note Manual at its centre");
+    s.setEditedPitch (id, 64.0f);
+    auto worst = [&] (auto expected) {
+        const Note& m = *s.findNote (id);
+        double w = 0;
+        for (const PitchPoint& p : m.curve)
+            if (p.time > t0 + 0.1 && p.time < t1 - 0.1) w = std::max (w, 100.0 * std::fabs (m.mapPitch (p.time, p.midi) - expected (p.time)));
+        return w;
+    };
+    const double eFlatVib = worst ([&] (double t) { return 64.0f + sagTruth (t, t0, t1) - n.originalCentre; });
+    s.setModulation (id, 1.0f); s.setDrift (id, 0.0f);
+    const double eNoDrift = worst ([&] (double t) { return 64.0f + vibT (t); });
+    s.setModulation (id, 2.0f); s.setDrift (id, 1.0f);
+    const double eDouble = worst ([&] (double t) { return 64.0f + sagTruth (t, t0, t1) - n.originalCentre + 2.0f * vibT (t); });
+    std::printf ("  mapPitch max error: mod 0/drift 1 (sag kept, vibrato gone) %.1f c; mod 1/drift 0 (vibrato kept, sag gone) %.1f c; mod 2/drift 1 (vibrato doubled) %.1f c  (input noise 3 c rms)\n",
+                 eFlatVib, eNoDrift, eDouble);
+    CHECK (eFlatVib <= 6 && eNoDrift <= 14 && eDouble <= 25, "modulation / drift scaling");
+    s.setModulation (id, 5.0f); s.setDrift (id, -1.0f);
+    CHECK (s.findNote (id)->modScale == 2.0f && s.findNote (id)->driftScale == 0.0f, "scales clamped to 0..2");
+    s.setFlatten (id, 0.25f);
+    CHECK (s.findNote (id)->modScale == 0.75f && s.findNote (id)->driftScale == 0.75f, "setFlatten sets both scales to 1 - f");
+    CHECK (! s.setModulation (12345, 1.0f) && ! s.setDrift (id, NAN), "invalid id / value refused");
+
+    // realtime override == mapPitch, for random scales, times (also outside the drift curve) and pitches
+    std::mt19937 r2 (9);
+    std::uniform_real_distribution<float> U (0, 1);
+    long hits = 0, mismatches = 0; double maxDiff = 0;
+    for (int combo = 0; combo < 20; ++combo)
+    {
+        s.setModulation (id, 2.0f * U (r2)); s.setDrift (id, 2.0f * U (r2)); s.setEditedPitch (id, 60.0f + 4.0f * U (r2));
+        h.pump();
+        const Note& m = *s.findNote (id);
+        for (int k = 0; k < 5000; ++k)
+        {
+            const double t = m.start - 0.005 + (m.end - m.start + 0.01) * (double) U (r2);
+            const float d = 61.5f + 1.2f * U (r2);
+            float tg = 0;
+            if (! h.overrideTarget (t, d, tg)) continue;
+            ++hits;
+            const float mp = m.mapPitch (t, d);
+            maxDiff = std::max (maxDiff, (double) std::fabs (tg - mp));
+            if (tg != mp) ++mismatches;
+        }
+    }
+    std::printf ("  override vs mapPitch: %ld lookups hit, %ld not bit-identical, max diff %.2g semitones\n", hits, mismatches, maxDiff);
+    CHECK (hits > 50000 && maxDiff <= 1e-5, "override agrees with mapPitch");
+    // bypass / auto
+    s.setState (id, NoteState::Bypass); h.pump();
+    float tg = 0;
+    CHECK (s.findNote (id)->mapPitch (2.5, 62.3f) == 62.3f && h.overrideTarget (2.5, 62.3f, tg) && tg == 62.3f, "bypass: sung");
+    s.resetNote (id); h.pump();
+    CHECK (s.findNote (id)->mapPitch (2.5, 62.3f) == 62.3f && ! h.overrideTarget (2.5, 62.3f, tg) && s.findNote (id)->modScale == 1.0f, "auto: sung, no override");
+    // re-segmentation keeps the scales
+    s.setModulation (id, 0.3f); s.setDrift (id, 1.7f);
+    s.resegmentAll();
+    const Note* m = s.findNote (id);
+    CHECK (m && m->modScale == 0.3f && m->driftScale == 1.7f && m->state == NoteState::Manual, "scales survive re-segmentation");
+}
+
+// ===========================================================================================
+//  Waveform capture
+// ===========================================================================================
+struct Peak { float mn, mx; };
+using PeakMap = std::map<int64_t, Peak>;
+
+static std::vector<float> makeSignal (size_t n, double sr, unsigned seed, float gain)
+{
+    std::mt19937 rng (seed);
+    std::normal_distribution<float> nd (0.0f, 0.02f);
+    std::vector<float> x (n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double t = (double) i / sr;
+        const double env = 0.5 + 0.5 * std::sin (2 * M_PI * 0.7 * t);
+        x[i] = gain * (float) (env * (0.6 * std::sin (2 * M_PI * 220 * t) + 0.2 * std::sin (2 * M_PI * 1250 * t))) + gain * nd (rng);
+        if ((i / 4410) % 7 == 3) x[i] *= 0.001f;   // quiet stretches
+    }
+    return x;
+}
+
+// offline 1 ms peaks of samples [n0, n0 + x.size()) at absolute sample index n0, quantised like the session
+static PeakMap offlinePeaks (const std::vector<float>& x, long n0, double sr)
+{
+    PeakMap m;
+    for (size_t i = 0; i < x.size(); ++i)
+    {
+        const int64_t k = waveBinOf ((double) ((long) i + n0) / sr);
+        auto it = m.find (k);
+        if (it == m.end()) m[k] = { x[i], x[i] };
+        else { it->second.mn = std::min (it->second.mn, x[i]); it->second.mx = std::max (it->second.mx, x[i]); }
+    }
+    for (auto& [k, p] : m) p = { decodeLevel (encodeLevel (p.mn)), decodeLevel (encodeLevel (p.mx)) };
+    return m;
+}
+
+// feeds x (first sample at absolute index n0) through NoteHooks::onInputAudio in random block sizes
+static void captureAudio (NoteHooks& h, const std::vector<float>& x, long n0, double sr, unsigned seed)
+{
+    std::mt19937 rng (seed);
+    h.captureArmed = true;
+    size_t pos = 0; int blocks = 0;
+    while (pos < x.size())
+    {
+        size_t bs = rng() % 10 == 0 ? 1 + rng() % 5 : 1 + rng() % 2048;
+        bs = std::min (bs, x.size() - pos);
+        tlAudio = true;
+        h.onInputAudio ((double) ((long) pos + n0) / sr, x.data() + pos, (int) bs, sr);
+        tlAudio = false;
+        pos += bs;
+        if (++blocks % 9 == 0) h.pump();
+    }
+    h.captureArmed = false;
+    tlAudio = true;
+    h.onInputAudio ((double) ((long) pos + n0) / sr, nullptr, 0, sr);   // transport stop: emit the last bin
+    tlAudio = false;
+    h.pump (true);
+}
+
+// reference for waveform(): aggregate the expected peaks with the same overlap rule
+static void refQuery (const PeakMap& m, double t0, double t1, int bins, std::vector<std::pair<float, float>>& out)
+{
+    out.assign ((size_t) bins, { 0.0f, 0.0f });
+    for (int j = 0; j < bins; ++j)
+    {
+        const double a = t0 + (t1 - t0) * (double) j / bins, b = t0 + (t1 - t0) * (double) (j + 1) / bins;
+        const int64_t ka = waveBinOf (a);
+        int64_t kb = (int64_t) std::ceil (b * 1000.0 - 1e-6) - 1; if (kb < ka) kb = ka;
+        bool any = false; float mn = 0, mx = 0;
+        for (auto it = m.lower_bound (ka); it != m.end() && it->first <= kb; ++it)
+        {
+            if (! any) { mn = it->second.mn; mx = it->second.mx; any = true; }
+            else { mn = std::min (mn, it->second.mn); mx = std::max (mx, it->second.mx); }
+        }
+        if (any) out[(size_t) j] = { mn, mx };
+    }
+}
+
+static size_t compareQuery (const NoteSession& s, const PeakMap& m, double t0, double t1, int bins)
+{
+    std::vector<std::pair<float, float>> got, want;
+    s.waveform (t0, t1, bins, got);
+    refQuery (m, t0, t1, bins, want);
+    size_t bad = 0;
+    for (size_t j = 0; j < want.size(); ++j) if (got[j] != want[j]) ++bad;
+    return bad + (got.size() != want.size() ? 1000000 : 0);
+}
+
+static void testWaveform()
+{
+    std::printf ("[waveform capture]\n");
+    const long allocs0 = gAudioAllocs.load();
+    for (double sr : { 44100.0, 48000.0 })
+    {
+        NoteHooks h;
+        const long n0 = (long) (10.0 * sr) + 123;           // starts mid-bin
+        const auto x = makeSignal ((size_t) (3.0 * sr), sr, 1, 0.8f);
+        captureAudio (h, x, n0, sr, 2);
+        PeakMap ref = offlinePeaks (x, n0, sr);
+        NoteSession& s = h.session();
+        const double ta = (double) ref.begin()->first / 1000.0, tb = (double) (ref.rbegin()->first + 1) / 1000.0;
+        const int nb = (int) (ref.rbegin()->first - ref.begin()->first + 1);
+        const size_t bad = compareQuery (s, ref, ta, tb, nb);
+        std::printf ("  %.0f Hz, 3 s in random blocks (1..2048 samples): %zu bins captured (offline %zu), %zu differ at 1 bin/ms\n", sr, s.waveformBinCount(), ref.size(), bad);
+        CHECK (s.waveformBinCount() == ref.size() && bad == 0, "block-wise capture == offline peaks");
+        double e0, e1;
+        CHECK (s.waveformExtent (e0, e1) && e0 == ta && std::fabs (e1 - tb) < 1e-12, "extent");
+
+        // zoom levels (also across the capture edges and into empty time)
+        size_t zb = 0;
+        zb += compareQuery (s, ref, 9.5, 13.5, 37);              // ~108 ms per bin
+        zb += compareQuery (s, ref, 10.3, 12.8, 1000);           // 2.5 ms per bin
+        zb += compareQuery (s, ref, 11.0, 11.02, 2000);          // 100 bins per ms
+        zb += compareQuery (s, ref, 10.00037, 10.01937, 333);    // unaligned
+        zb += compareQuery (s, ref, 9.99, 10.01, 77);            // capture start inside
+        zb += compareQuery (s, ref, 20.0, 21.0, 50);             // nothing captured
+        std::printf ("  queries at 6 zoom levels (108 ms/bin .. 100 bins/ms, unaligned, edges, empty): %zu bins differ from the reference\n", zb);
+        CHECK (zb == 0, "zoom queries");
+
+        // punch-in: a second take over [11.0005, 11.5) s with a quieter, different signal
+        const long p0 = (long) (11.0005 * sr), p1 = (long) (11.5 * sr);
+        const auto y = makeSignal ((size_t) (p1 - p0), sr, 7, 0.05f);
+        captureAudio (h, y, p0, sr, 3);
+        const PeakMap ref2 = offlinePeaks (y, p0, sr);
+        PeakMap expect = ref;
+        for (auto it = expect.begin(); it != expect.end();)
+            it = (it->first >= ref2.begin()->first && it->first <= ref2.rbegin()->first) ? expect.erase (it) : std::next (it);
+        for (const auto& kv : ref2) expect[kv.first] = kv.second;
+        const size_t bad2 = compareQuery (s, expect, ta, tb, nb);
+        std::printf ("  punch-in take 11.0005..11.5 s: %zu bins differ from (old outside + new inside)\n", bad2);
+        CHECK (bad2 == 0 && s.waveformBinCount() == expect.size(), "punch-in replaces the range");
+
+        // serialization round trip
+        const std::string blob = s.serialize();
+        NoteSession t;
+        CHECK (t.deserialize (blob) && t.serialize() == blob && compareQuery (t, expect, ta, tb, nb) == 0 && t.waveformBinCount() == s.waveformBinCount(),
+               "waveform survives serialize/deserialize");
+        // delete a range
+        t.deleteRange (12.0, 12.5);
+        for (auto it = expect.begin(); it != expect.end();) it = (it->first >= 12000 && it->first < 12500) ? expect.erase (it) : std::next (it);
+        CHECK (compareQuery (t, expect, ta, tb, nb) == 0, "deleteRange clears the waveform");
+        // disarmed: nothing is captured
+        const size_t before = s.waveformBinCount();
+        h.captureArmed = false;
+        h.onInputAudio (30.0, x.data(), 4096, sr);
+        h.pump();
+        CHECK (s.waveformBinCount() == before, "no capture while disarmed");
+    }
+    CHECK (gAudioAllocs.load() == allocs0, "onInputAudio does not allocate");
+
+    // 10 minutes: storage size and full-view query speed
+    {
+        NoteSession s;
+        std::mt19937 rng (3);
+        std::uniform_real_distribution<float> U (0, 1);
+        std::vector<WaveBin> bins;
+        for (int64_t k = 0; k < 600000; ++k)
+        {
+            const float a = 0.5f * U (rng) * (float) (0.5 + 0.5 * std::sin ((double) k * 0.001));
+            bins.push_back ({ k, -a * U (rng), a * U (rng) });
+        }
+        const size_t empty = s.serialize().size();
+        for (size_t i = 0; i < bins.size(); i += 33) s.addWaveform (bins.data() + i, std::min<size_t> (33, bins.size() - i));
+        const std::string blob = s.serialize();
+        std::vector<std::pair<float, float>> out;
+        double a = nowSec();
+        for (int r = 0; r < 10; ++r) s.waveform (0.0, 600.0, 2000, out);
+        double b = nowSec();
+        for (int r = 0; r < 10; ++r) s.waveform (300.0, 310.0, 2000, out);
+        double c = nowSec();
+        std::printf ("  10 min of waveform: %zu bins -> %.2f MB serialized; query 10 min -> 2000 bins %.2f ms, 10 s -> 2000 bins %.2f ms\n",
+                     s.waveformBinCount(), (double) (blob.size() - empty) / 1048576.0, (b - a) * 100, (c - b) * 100);
+        CHECK (s.waveformBinCount() == 600000 && blob.size() - empty < 1300000, "10 min waveform size");
+    }
+}
+
+// ===========================================================================================
+//  Amplitudes
+// ===========================================================================================
+static void testAmplitude()
+{
+    std::printf ("[amplitude envelope]\n");
+    const double t0 = 1.0, t1 = 2.0, hop = 256.0 / 48000.0;
+    auto ampA = [&] (double t) { return 0.05f + 0.45f * (float) ((t - t0) / (t1 - t0)); };   // crescendo
+    auto ampB = [&] (double t) { return 0.40f - 0.38f * (float) ((t - t0) / (t1 - t0)); };   // decrescendo
+    std::mt19937 rng (6);
+    std::normal_distribution<float> nd (0.0f, 0.03f);
+    std::vector<CaptureFrame> fr;
+    for (double t = t0; t < t1; t += hop)
+    {
+        CaptureFrame f; f.time = t; f.count = 2;
+        const bool swap = rng() & 1;   // voice order in the frame is arbitrary
+        f.midi[swap ? 1 : 0] = 60.0f + nd (rng); f.amp[swap ? 1 : 0] = ampA (t);
+        f.midi[swap ? 0 : 1] = 67.0f + nd (rng); f.amp[swap ? 0 : 1] = ampB (t);
+        fr.push_back (f);
+    }
+    NoteHooks h;
+    captureVia (h, fr);
+    const NoteSession& s = h.session();
+    CHECK (s.notes().size() == 2, "two notes (%zu)", s.notes().size());
+    if (s.notes().size() != 2) return;
+    double worst = 0;
+    for (const Note& n : s.notes())
+    {
+        const bool isA = n.originalCentre < 63;
+        for (double t = t0 + 0.02; t < t1 - 0.02; t += 0.013)
+        {
+            const float want = isA ? ampA (t) : ampB (t), got = s.noteEnvelope (n, t);
+            worst = std::max (worst, (double) std::fabs (got / want - 1.0f));
+        }
+        const float peakWant = isA ? ampA (t1) : ampB (t0);
+        CHECK (std::fabs (n.peakAmp / peakWant - 1.0f) < 0.06f, "peakAmp %.3f want %.3f", n.peakAmp, peakWant);
+        bool driftAmp = true;
+        for (const PitchPoint& d : n.drift) driftAmp = driftAmp && std::fabs (d.amp - s.noteEnvelope (n, std::min (d.time, n.end - 1e-9))) < 1e-6f;
+        CHECK (driftAmp, "drift points carry the envelope");
+        CHECK (s.noteEnvelope (n, n.start - 0.01) == 0.0f && s.noteEnvelope (n, n.end) == 0.0f, "0 outside the note");
+    }
+    std::printf ("  2-voice chord, crescendo + decrescendo: max envelope error %.1f%% (8-bit log quantisation: 0.72 dB steps)\n", worst * 100);
+    CHECK (worst < 0.05, "per-note envelopes");
+
+    // loud parts weigh more in the centre: 62.0 -> 62.2 linearly while the level rises 0.01 -> 1
+    {
+        std::vector<CaptureFrame> f2;
+        for (double t = 5.0; t < 6.0; t += 128.0 / 44100.0)
+        {
+            CaptureFrame f; f.time = t; f.count = 1; const float u = (float) (t - 5.0);
+            f.midi[0] = 62.0f + 0.2f * u; f.amp[0] = 0.01f + 0.99f * u;
+            f2.push_back (f);
+        }
+        NoteHooks h2;
+        captureVia (h2, f2);
+        const auto& ns = h2.session().notes();
+        const float want = 62.0f + 0.2f * (0.5f * 0.01f + 0.99f / 3.0f) / (0.01f + 0.99f / 2.0f);
+        CHECK (ns.size() == 1 && std::fabs (ns[0].originalCentre - want) < 0.01f, "amplitude-weighted centre %.3f want %.3f (unweighted 62.100)",
+               ns.empty() ? 0.0f : ns[0].originalCentre, want);
+        if (! ns.empty()) std::printf ("  rising pitch under a crescendo: centre %.3f (amplitude-weighted truth %.3f, unweighted 62.100)\n", ns[0].originalCentre, want);
+    }
+
+    // no amplitudes reported (nullptr): envelope falls back to the captured waveform
+    {
+        NoteHooks h3;
+        std::vector<CaptureFrame> f3;
+        for (double t = 3.0; t < 3.6; t += 128.0 / 44100.0) { CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = 57.0f; f3.push_back (f); }
+        h3.captureArmed = true;
+        for (const CaptureFrame& f : f3) h3.onDetected (f.time, f.midi, nullptr, f.count);
+        h3.captureArmed = false; h3.pump (true);
+        const double sr = 44100.0;
+        std::vector<float> x ((size_t) (0.8 * sr));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.3f * (float) std::sin (2 * M_PI * 220.0 * (double) i / sr);
+        captureAudio (h3, x, (long) (2.9 * sr), sr, 4);
+        const auto& ns = h3.session().notes();
+        CHECK (ns.size() == 1 && ns[0].peakAmp == 0.0f, "no amplitudes -> peakAmp 0");
+        if (ns.size() == 1)
+        {
+            const float e = h3.session().noteEnvelope (ns[0], 3.3);
+            CHECK (std::fabs (e / 0.3f - 1.0f) < 0.05f, "waveform fallback envelope %.3f", e);
+        }
+    }
+}
+
+// ===========================================================================================
+//  Loading v1 sessions
+// ===========================================================================================
+struct V1Writer
+{
+    std::string s;
+    void u8 (uint8_t v) { s.push_back ((char) v); }
+    void var (uint64_t v) { while (v >= 0x80) { u8 ((uint8_t) (v | 0x80)); v >>= 7; } u8 ((uint8_t) v); }
+    void svar (int64_t v) { var (((uint64_t) v << 1) ^ (uint64_t) (v >> 63)); }
+    void f64 (double d) { uint64_t v; std::memcpy (&v, &d, 8); for (int i = 0; i < 8; ++i) u8 ((uint8_t) (v >> (8 * i))); }
+    void f32 (float f) { uint32_t v; std::memcpy (&v, &f, 4); for (int i = 0; i < 4; ++i) u8 ((uint8_t) (v >> (8 * i))); }
+};
+
+// Writes a session in the v1 format (what the previous version of NoteSession produced).
+static std::string encodeV1 (const NoteSession& s, const std::vector<float>& flatten)
+{
+    V1Writer w;
+    for (char c : { 'P', 'T', 'N', 'S' }) w.u8 ((uint8_t) c);
+    w.u8 (1);
+    const auto& fr = s.frames();
+    w.var (fr.size());
+    int64_t pt = 0; int32_t pq[CaptureFrame::kMaxVoices] {};
+    for (const CaptureFrame& f : fr)
+    {
+        const int64_t tq = std::llround (f.time * 1e6); w.svar (tq - pt); pt = tq;
+        w.u8 ((uint8_t) f.count);
+        for (int k = 0; k < f.count; ++k) { const int32_t q = (int32_t) std::lround (f.midi[k] * 256.0f); w.svar (q - pq[k]); pq[k] = q; }
+    }
+    uint32_t maxId = 0;
+    for (const Note& n : s.notes()) maxId = std::max (maxId, n.id);
+    w.var (maxId + 1);
+    w.var (s.notes().size());
+    for (size_t i = 0; i < s.notes().size(); ++i)
+    {
+        const Note& n = s.notes()[i];
+        w.var (n.id); w.var ((uint64_t) n.voice); w.f64 (n.start); w.f64 (n.end);
+        w.f32 (n.originalCentre - 0.01f);   // the old centre estimate (slightly different): recomputed on load
+        w.f32 (n.editedPitch); w.f32 (flatten[i]); w.u8 ((uint8_t) n.state);
+        std::vector<uint64_t> refs; size_t prev = 0;
+        for (const PitchPoint& p : n.curve)
+        {
+            size_t k = s.firstFrameAtOrAfter (p.time);
+            int slot = -1;
+            for (; slot < 0; ++k) for (int sl = 0; sl < fr[k].count; ++sl) if (fr[k].midi[sl] == p.midi) { slot = sl; break; }
+            --k;
+            refs.push_back (((uint64_t) (k - prev) << 3) | (uint64_t) slot); prev = k;
+        }
+        w.var (refs.size()); for (uint64_t r : refs) w.var (r);
+    }
+    w.u8 (0); w.f64 (0); w.f64 (0);
+    return w.s;
+}
+
+static void testV1Load()
+{
+    std::printf ("[loading v1 sessions]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));   // no amplitudes, like v1
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    std::vector<float> flatten (s.notes().size(), 0.0f);
+    s.setEditedPitch (s.notes()[1].id, 63.0f);
+    s.setFlatten (s.notes()[2].id, 0.25f); flatten[2] = 0.25f;
+    s.setEditedPitch (s.notes()[5].id, 65.0f); s.setFlatten (s.notes()[5].id, 1.0f); flatten[5] = 1.0f;
+    s.setState (s.notes()[6].id, NoteState::Bypass);
+    const std::string v1 = encodeV1 (s, flatten);
+    NoteSession t;
+    CHECK (t.deserialize (v1), "v1 accepted");
+    bool same = t.notes().size() == s.notes().size();
+    for (size_t i = 0; same && i < s.notes().size(); ++i)
+    {
+        const Note& a = s.notes()[i]; const Note& b = t.notes()[i];
+        same = a.id == b.id && a.state == b.state && a.editedPitch == b.editedPitch && a.modScale == b.modScale && a.driftScale == b.driftScale
+               && a.originalCentre == b.originalCentre && a.stableStart == b.stableStart && a.stableEnd == b.stableEnd
+               && a.drift.size() == b.drift.size() && a.vibratoDepthCents == b.vibratoDepthCents && a.curve.size() == b.curve.size();
+        for (size_t k = 0; same && k < a.drift.size(); ++k) same = a.drift[k].time == b.drift[k].time && a.drift[k].midi == b.drift[k].midi;
+    }
+    CHECK (same, "v1: flatten -> scales, analysis recomputed from the frames (identical to a fresh analysis)");
+    CHECK (t.notes().size() == 8 && t.notes()[2].modScale == 0.75f && t.notes()[5].driftScale == 0.0f && ! t.notes()[0].drift.empty(), "v1 field mapping");
+    const std::string v2 = t.serialize();
+    NoteSession u;
+    CHECK (v2[4] == 2 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v2");
+    std::printf ("  v1 %zu bytes -> v2 %zu bytes (adds stable range, drift curve, vibrato, amplitudes)\n", v1.size(), v2.size());
+}
+
 static void testConcurrency()
 {
-    std::printf ("[concurrency: audio thread vs edits/publish]\n");
+    std::printf ("[concurrency: audio thread (pitch + waveform capture, overrides) vs edits/publish/queries]\n");
     NoteHooks h (1 << 14);
     {   // seed with material so there is something to edit
         const double hop = 256.0 / 48000.0;
@@ -531,13 +1103,26 @@ static void testConcurrency()
         const double hop = 256.0 / 48000.0;
         double t = 0.0;
         float m[3];
+        const float amps[3] = { 0.3f, 0.2f, 0.1f };
+        float blk[256];
+        uint32_t lcg = 1;
         long n = 0, hit = 0;
         while (! stop.load (std::memory_order_relaxed))
         {
             // loop the first 2 s of the timeline (recapture = punch-in over and over)
             t += hop; if (t > 2.0) t = 0.0;
             m[0] = 48 + 0.1f * (float) std::sin (t * 30); m[1] = 52.2f; m[2] = 55.0f + 0.3f * (float) std::sin (t * 37);
-            h.onDetected (t, m, 3);
+            h.onDetected (t, m, amps, 3);
+            // the matching 256 input samples, split into up to three blocks of random size
+            for (int i = 0; i < 256; ++i) blk[i] = 0.5f * (float) std::sin ((t + i / 48000.0) * 2000.0);
+            int done = 0;
+            while (done < 256)
+            {
+                lcg = lcg * 1664525u + 1013904223u;
+                const int bs = std::min (256 - done, 1 + (int) ((lcg >> 8) % 200));
+                h.onInputAudio (t + done / 48000.0, blk + done, bs, 48000.0);
+                done += bs;
+            }
             float tg;
             for (int v = 0; v < 3; ++v) { if (h.overrideTarget (t, m[v], tg)) ++hit; ++n; }
         }
@@ -545,7 +1130,8 @@ static void testConcurrency()
         tlAudio = false;
     });
     std::mt19937 rng (3);
-    size_t freed = 0, published = 0, edits = 0;
+    size_t freed = 0, published = 0, edits = 0, waveNonZero = 0;
+    double envSum = 0.0;
     const double tEnd = nowSec() + 1.5;
     int iter = 0;
     while (nowSec() < tEnd)
@@ -559,13 +1145,16 @@ static void testConcurrency()
         {
             const Note& n = s.notes()[rng() % s.notes().size()];
             const uint32_t id = n.id;
-            switch (rng() % 6)
+            switch (rng() % 9)
             {
                 case 0: s.setEditedPitch (id, n.originalCentre + (float) (rng() % 5) - 2); break;
                 case 1: s.setState (id, NoteState::Bypass); break;
                 case 2: s.setFlatten (id, 0.5f); break;
                 case 3: { const uint32_t r2 = s.split (id, 0.5 * (n.start + n.end)); if (r2 && rng() % 2) s.merge (id, r2); break; }
                 case 4: s.resetNote (id); break;
+                case 5: s.setModulation (id, (float) (rng() % 5) * 0.5f); break;
+                case 6: s.setDrift (id, (float) (rng() % 5) * 0.5f); break;
+                case 7: { std::vector<std::pair<float, float>> wf; s.waveform (0.0, 2.0, 400, wf); waveNonZero += wf[200].second > 0.0f; envSum += s.noteEnvelope (n, 0.5 * (n.start + n.end)); break; }
                 default: s.publish(); ++published; break;
             }
             ++edits;
@@ -576,9 +1165,11 @@ static void testConcurrency()
     audio.join();
     h.pump (true);
     freed += h.store().collectGarbage();
-    std::printf ("  %ld lookups (%ld overrides), %zu edits, %zu publishes, %zu tables freed, %zu retired left, %llu frames dropped, audio-thread allocations %ld\n",
-                 calls.load(), hits.load(), edits, published, freed, h.store().retiredCount(), (unsigned long long) h.droppedFrames(), gAudioAllocs.load());
+    std::printf ("  %ld lookups (%ld overrides), %zu edits, %zu publishes, %zu tables freed, %zu retired left, %llu frames / %llu wave bins dropped, %zu waveform bins stored, audio-thread allocations %ld\n",
+                 calls.load(), hits.load(), edits, published, freed, h.store().retiredCount(), (unsigned long long) h.droppedFrames(),
+                 (unsigned long long) h.droppedWaveBins(), h.session().waveformBinCount(), gAudioAllocs.load());
     CHECK (calls.load() > 10000 && published > 100 && freed > 50, "activity");
+    CHECK (h.session().waveformBinCount() > 1000 && waveNonZero > 0 && envSum > 0.0, "waveform captured and queried concurrently");
     CHECK (gAudioAllocs.load() == 0, "no allocation on the audio thread");
     CHECK (h.store().retiredCount() == 0, "all retired tables freed");
 }
@@ -610,12 +1201,18 @@ static void testSpeed()
     double t1 = nowSec();
     NoteSession& s = h.session();
     for (size_t i = 0; i < s.notes().size(); ++i)
-        if (i % 3 == 0) s.setEditedPitch (s.notes()[i].id, s.notes()[i].originalCentre + 1); else if (i % 3 == 1) s.setState (s.notes()[i].id, NoteState::Bypass);
+        if (i % 3 == 0)
+        {
+            const uint32_t id = s.notes()[i].id;
+            s.setEditedPitch (id, s.notes()[i].originalCentre + 1); s.setModulation (id, 0.5f); s.setDrift (id, 0.25f);
+        }
+        else if (i % 3 == 1) s.setState (s.notes()[i].id, NoteState::Bypass);
     double t2 = nowSec();
     h.pump();
     double t3 = nowSec();
-    std::printf ("  %zu notes from %zu frames (segmentation %.0f ms), table build+publish %.2f ms, %zu segments\n",
-                 s.notes().size(), fr.size(), (t1 - t0) * 1e3, (t3 - t2) * 1e3, h.store().current()->bounds.size());
+    std::printf ("  %zu notes from %zu frames (segmentation + analysis %.0f ms), table build+publish %.2f ms, %zu segments, drift pool %zu samples (%.0f KB)\n",
+                 s.notes().size(), fr.size(), (t1 - t0) * 1e3, (t3 - t2) * 1e3, h.store().current()->bounds.size(),
+                 h.store().current()->driftPool.size(), (double) h.store().current()->driftPool.size() * 4.0 / 1024.0);
     CHECK (s.notes().size() >= 4900 && s.notes().size() <= 5100, "about 5000 notes (%zu)", s.notes().size());
     const size_t Q = 1 << 20;
     std::vector<double> qt (Q); std::vector<float> qp (Q);
@@ -676,6 +1273,11 @@ int main (int argc, char** argv)
         testEditsSurvive();
         testSerialize();
         testOverride();
+        testStableRegion();
+        testDriftModulation();
+        testWaveform();
+        testAmplitude();
+        testV1Load();
     }
     testConcurrency();
     if (! tsanOnly) testSpeed();

@@ -14,8 +14,11 @@ namespace polytune {
 struct PitchHooks
 {
     virtual ~PitchHooks() = default;
-    // Capture: report every detected voice pitch (MIDI, fractional) for one analysis frame.
-    virtual void onDetected (double time, const float* detectedMidi, int count) { (void) time; (void) detectedMidi; (void) count; }
+    // Capture: report every detected voice pitch (MIDI, fractional) for one analysis frame,
+    // with each voice's linear amplitude (RMS-like, 0..~1 for a full-scale signal; may be
+    // nullptr if unknown). Used to draw Melodyne-style note blobs.
+    virtual void onDetected (double time, const float* detectedMidi, const float* amplitudes, int count)
+    { (void) time; (void) detectedMidi; (void) amplitudes; (void) count; }
     // Override: if a manually edited note covers this time and matches this detected
     // pitch, write the wanted target (MIDI, before transpose) and return true. The engine
     // then uses it instead of targetMidiFor() (amount/humanize do not apply to it, but

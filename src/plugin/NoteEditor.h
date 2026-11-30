@@ -3,14 +3,21 @@
 #include <set>
 #include "PluginProcessor.h"
 
-// Melodyne-style piano roll over the captured pitch track. Edited notes override the
-// auto-tune at playback; untouched notes stay under auto-tune control.
+// Melodyne-style note view over the captured performance:
+//  - every note is a blob shaped by its waveform / loudness,
+//  - a solid pitch-center line marks the stable "main" part of the note,
+//  - the squiggly pitch curve shows scoops, falls, vibrato and drift.
+// Edited notes override the auto-tune at playback; untouched notes stay auto-tuned.
 class PianoRoll : public juce::Component, private juce::Timer
 {
 public:
+    enum class Tool { Main, Center, Modulation, Drift, Split };
+
     explicit PianoRoll (PolyTuneProcessor& p);
 
     void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDrag (const juce::MouseEvent&) override;
     void mouseUp (const juce::MouseEvent&) override;
@@ -18,10 +25,11 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
 
-    // Actions (used by the toolbar too). All operate on the selection.
+    // Actions (used by the toolbar too). With nothing selected they act on every note.
     void transposeSelection (float semis);
-    void snapSelectionToScale();
-    void setFlattenSelection (float amount);
+    void centerSelection();            // Pitch Center: put each note's flat line exactly on its (scale) note
+    void setModulationSelection (float scale);
+    void setDriftSelection (float scale);
     void toggleBypassSelection();
     void resetSelection();
     void mergeSelection();
@@ -29,11 +37,14 @@ public:
     void clearAll();
     void zoomToFit();
 
+    Tool tool = Tool::Main;
     bool snapToScale = true;
     bool followPlayhead = true;
+    bool showWaveform = true;
     std::function<void()> onSelectionChanged;
-    int selectionSize() const { return (int) selection.size(); }
-    float selectionFlatten() const;
+    std::function<void (const juce::String&)> onInfo;   // hover/selection readout
+    float selectionModulation() const;
+    float selectionDrift() const;
 
 private:
     void timerCallback() override;
@@ -41,30 +52,34 @@ private:
     double timeForX (float x) const;
     float yForMidi (float m) const;
     float midiForY (float y) const;
-    juce::Rectangle<float> noteRect (const polytune::notes::Note&) const;
+    float displayPitch (const polytune::notes::Note&) const;
+    juce::Rectangle<float> noteBounds (const polytune::notes::Note&) const;
     uint32_t noteAt (juce::Point<float>) const;
     float snapPitch (float midi) const;
     void showMenu();
+    void paintNote (juce::Graphics&, const polytune::notes::Note&, bool soloVoice, float waveNorm);
+    juce::String describe (const polytune::notes::Note&) const;
     template <typename Fn> void editSelection (Fn&& fn);
 
     PolyTuneProcessor& proc;
     std::set<uint32_t> selection;
+    uint32_t hovered = 0;
 
-    // View
-    double viewStart = 0.0;     // seconds at left edge of the roll area
+    double viewStart = 0.0;
     double pxPerSec = 120.0;
-    float midiTop = 84.0f;      // MIDI note at the top edge
-    float pxPerSemi = 14.0f;
+    float midiTop = 84.0f;
+    float pxPerSemi = 16.0f;
     static constexpr float keysW = 46.0f;
+    static constexpr float rulerH = 18.0f;
 
-    // Drag state
-    enum class Drag { None, Move, Rubber, Pan } drag = Drag::None;
+    enum class Drag { None, Move, Rubber, Pan, Scale } drag = Drag::None;
     juce::Point<float> dragStart;
-    std::map<uint32_t, float> dragOrigPitch;
+    std::map<uint32_t, float> dragOrig;
     juce::Rectangle<float> rubber;
     double panStartTime = 0.0;
     float panStartMidi = 0.0f;
     uint64_t lastRevision = ~uint64_t (0);
+    std::vector<std::pair<float, float>> waveScratch;
 };
 
 class NoteEditorPanel : public juce::Component
@@ -76,14 +91,18 @@ public:
 
 private:
     void updateCaptureButton();
+    void selectTool (PianoRoll::Tool);
     PolyTuneProcessor& proc;
     PianoRoll roll;
 
     juce::TextButton captureBtn { "CAPTURE" }, editsBtn { "EDITS ON" }, snapBtn { "SNAP TO SCALE" },
-                     followBtn { "FOLLOW" }, fitBtn { "FIT" }, autoBtn { "SNAP NOTES" },
-                     bypassBtn { "BYPASS" }, resetBtn { "RESET" }, mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" };
-    juce::Slider flattenSlider, transitionSlider;
-    juce::Label flattenLabel, transitionLabel, hint;
+                     followBtn { "FOLLOW" }, fitBtn { "FIT" }, waveBtn { "WAVEFORM" },
+                     toolMain { "MAIN" }, toolCenter { "PITCH CENTER" }, toolMod { "MODULATION" },
+                     toolDrift { "DRIFT" }, toolSplit { "SPLIT" },
+                     centerBtn { "CENTER NOTES" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
+                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" };
+    juce::Slider modSlider, driftSlider, transitionSlider;
+    juce::Label modLabel, driftLabel, transitionLabel, info, hint;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transitionAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> editsAtt;
 };

@@ -39,7 +39,44 @@ static float synth (double t, int ch)
     return (float) (0.08 * s);
 }
 
-static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juce::AudioBuffer<float>* record)
+// A sung-like phrase for the Melodyne-style view: each note scoops in, settles, gets vibrato,
+// and falls off at the end; breathy gaps in between; formant-shaped harmonics.
+static float vocal (double t, int)
+{
+    struct N { double start, len, midi; };
+    static const N notes[] = { { 0.10, 0.70, 62.20 }, { 0.88, 0.45, 64.0 - 0.25 }, { 1.40, 1.10, 67.15 }, { 2.58, 0.80, 65.0 - 0.3 } };
+    double s = 0.0;
+    for (const auto& n : notes)
+    {
+        const double u = t - n.start;
+        if (u < 0.0 || u > n.len) continue;
+        double cents = 0.0;
+        if (u < 0.12) cents -= 150.0 * std::pow (1.0 - u / 0.12, 2.0);                     // scoop
+        if (u > n.len - 0.10) cents -= 200.0 * std::pow ((u - (n.len - 0.10)) / 0.10, 2.0); // fall
+        if (u > 0.30) cents += 30.0 * std::min (1.0, (u - 0.30) / 0.2) * std::sin (2.0 * juce::MathConstants<double>::pi * 5.5 * u); // vibrato
+        cents += 8.0 * std::sin (2.0 * juce::MathConstants<double>::pi * 0.7 * u);          // slow drift
+        const double f0 = 440.0 * std::pow (2.0, (n.midi + cents / 100.0 - 69.0) / 12.0);
+        // phase accumulated analytically is awkward; use an integrated phase approximation per note
+        static thread_local double phase[4] = { 0, 0, 0, 0 };
+        const int idx = (int) (&n - notes);
+        phase[idx] += 2.0 * juce::MathConstants<double>::pi * f0 / 48000.0;
+        const double env = std::min (1.0, u / 0.03) * std::min (1.0, (n.len - u) / 0.06) * (0.8 + 0.2 * std::sin (3.0 * u));
+        double v = 0.0;
+        for (int k = 1; k <= 24; ++k)
+        {
+            const double fk = f0 * k;
+            const double formant = std::exp (-std::pow ((fk - 700.0) / 300.0, 2.0)) + 0.6 * std::exp (-std::pow ((fk - 1200.0) / 400.0, 2.0))
+                                 + 0.25 * std::exp (-std::pow ((fk - 2600.0) / 600.0, 2.0)) + 0.05;
+            v += formant * std::sin (phase[idx] * k) / k;
+        }
+        s += 0.35 * env * v;
+    }
+    return (float) s;
+}
+
+using SynthFn = float (*) (double, int);
+
+static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juce::AudioBuffer<float>* record, SynthFn fn = synth)
 {
     const int block = 512; const double fs = 48000.0;
     juce::AudioBuffer<float> buf (2, block); juce::MidiBuffer midi;
@@ -50,7 +87,7 @@ static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juc
         ph.time = b * block / fs;
         for (int i = 0; i < block; ++i)
         {
-            const float v = synth (ph.time + i / fs, 0);
+            const float v = fn (ph.time + i / fs, 0);
             buf.setSample (0, i, v); buf.setSample (1, i, v);
         }
         p.processBlock (buf, midi);
@@ -167,10 +204,57 @@ int main()
     check (p->getLatencySamples() < 2000, "mono mode switches to low latency (" + juce::String (p->getLatencySamples()) + ")");
     setParam (*p, "mode", 1);
 
+    // Mono "vocal" scenario for the Melodyne-style view.
+    std::unique_ptr<PolyTuneProcessor> pv (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    FakePlayHead phv; pv->setPlayHead (&phv);
+    setParam (*pv, "mode", 0); setParam (*pv, "key", 0); setParam (*pv, "scale", 1); setParam (*pv, "retune", 0);
+    pv->prepareToPlay (48000.0, 512);
+    pv->noteHooks.captureArmed = true;
+    juce::AudioBuffer<float> vin; runPass (*pv, phv, 3.6, &vin, vocal);
+    pv->noteHooks.captureArmed = false;
+    {
+        juce::AudioBuffer<float> dry (2, (int) (3.6 * 48000)); for (int i = 0; i < dry.getNumSamples(); ++i) { const float v = vocal (i / 48000.0, 0); dry.setSample (0, i, v); dry.setSample (1, i, v); }
+        writeWav (dry, out.getChildFile ("vocal_dry.wav"));
+        writeWav (vin, out.getChildFile ("vocal_autotuned.wav"));
+        std::lock_guard<std::mutex> l (pv->sessionMutex);
+        auto& s = pv->noteHooks.session();
+        std::printf ("vocal: %d notes\n", (int) s.notes().size());
+        const double truthStart[] = { 0.10, 0.88, 1.40, 2.58 }, truthMidi[] = { 62.20, 63.75, 67.15, 64.70 };
+        int good = 0;
+        for (auto& n : s.notes())
+        {
+            std::printf ("  %.3f-%.3f stable %.3f-%.3f centre %.3f vib %.0fc %.1fHz peak %.3f\n", n.start, n.end, n.stableStart, n.stableEnd, n.originalCentre, n.vibratoDepthCents, n.vibratoRateHz, n.peakAmp);
+            for (int k = 0; k < 4; ++k)
+                if (std::abs (n.start - truthStart[k]) < 0.06 && std::abs (n.originalCentre - truthMidi[k]) < 0.08) ++good;
+        }
+        check (s.notes().size() == 4 && good == 4, "vocal phrase: 4 notes, centres within 8 cents of the true sung pitch (scoops/falls ignored)");
+        // Show some edits in the screenshot: note 3 centred with vibrato removed, note 4 moved up.
+        if (s.notes().size() == 4)
+        {
+            const auto id3 = s.notes()[2].id, id4 = s.notes()[3].id;
+            s.setEditedPitch (id3, 67.0f); s.setModulation (id3, 0.0f);
+            s.setEditedPitch (id4, 67.0f);
+            s.publish();
+        }
+    }
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> ed (pv->createEditor());
+        ed->setSize (1100, 700);
+        for (auto* c : ed->getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c))
+                if (b->getButtonText() == "NOTE EDITOR") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
+        for (auto* c : ed->getChildren())
+            if (auto* np = dynamic_cast<NoteEditorPanel*> (c))
+                for (auto* cc : np->getChildren())
+                    if (auto* b = dynamic_cast<juce::TextButton*> (cc))
+                        if (b->getButtonText() == "FIT") b->onClick();
+        snapshot (*ed, out.getChildFile ("editor_vocal.png"));
+    }
+
     // Editor screenshots.
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
-        ed->setSize (980, 640);
+        ed->setSize (1100, 700);
         snapshot (*ed, out.getChildFile ("editor_auto.png"));
         for (auto* c : ed->getChildren())
             if (auto* b = dynamic_cast<juce::TextButton*> (c))

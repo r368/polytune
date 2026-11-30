@@ -16,13 +16,43 @@ namespace polytune::notes {
 
 enum class NoteState : uint8_t { Auto = 0, Manual = 1, Bypass = 2 };
 
+// ---- the manual-note pitch maths, shared by Note::mapPitch and the realtime table --------
+// A note's drift curve is sampled on a uniform grid: point k is at t0 + k * kDriftStep.
+constexpr double kDriftStep = 0.010;
+
+// slow(t) = drift(t) - centre, linearly interpolated; 0 outside [t0, t0 + (n-1) * step].
+// get(k) returns the k-th drift value (absolute MIDI).
+template <typename Get>
+inline float driftSlowAt (const Get& get, uint32_t n, double t0, float centre, double t) noexcept
+{
+    if (n == 0) return 0.0f;
+    const double x = (t - t0) * (1.0 / kDriftStep);
+    if (! (x >= 0.0) || x > (double) (n - 1)) return 0.0f;
+    if (n == 1) return get (0) - centre;
+    uint32_t k = (uint32_t) x;
+    if (k > n - 2) k = n - 2;
+    const float f = (float) (x - (double) k);
+    const float a = get (k), b = get (k + 1);
+    return (a + f * (b - a)) - centre;
+}
+
+// Manual note: edited + driftScale * slow + modScale * (sung - centre - slow)
+inline float manualPitch (float edited, float centre, float modScale, float driftScale, float slow, float sung) noexcept
+{
+    return edited + driftScale * slow + modScale * (sung - centre - slow);
+}
+
 struct OverrideEntry
 {
     float centre = 0.0f;     // originalCentre (MIDI)
     float edited = 0.0f;     // editedPitch (MIDI)
-    float keep = 1.0f;       // 1 - flatten
+    float modScale = 1.0f;   // Pitch Modulation (fast part) scale
+    float driftScale = 1.0f; // Pitch Drift (slow part) scale
     float radius = 1.0f;     // match radius around centre (semitones, >= 1)
     NoteState state = NoteState::Auto;
+    uint32_t driftOff = 0;   // drift curve = driftPool[driftOff .. driftOff + driftCount)
+    uint32_t driftCount = 0;
+    double driftT0 = 0.0;    // time of the first drift sample
 };
 
 struct OverrideTable
@@ -33,6 +63,7 @@ struct OverrideTable
     std::vector<uint32_t> segStart;
     std::vector<uint32_t> refs;
     std::vector<OverrideEntry> entries;
+    std::vector<float> driftPool;   // drift samples (absolute MIDI) of the Manual entries
     uint64_t version = 0;
     // O(1) accelerator: grid[g] = segment containing gridT0 + g / gridScale
     double gridT0 = 0.0, gridScale = 0.0;
@@ -92,7 +123,13 @@ struct OverrideTable
         if (best == nullptr) return false;
         switch (best->state)
         {
-            case NoteState::Manual: target = best->edited + best->keep * (detected - best->centre); return true;
+            case NoteState::Manual:
+            {
+                const float* pool = driftPool.data() + best->driftOff;
+                const float slow = driftSlowAt ([pool] (uint32_t k) { return pool[k]; }, best->driftCount, best->driftT0, best->centre, time);
+                target = manualPitch (best->edited, best->centre, best->modScale, best->driftScale, slow, detected);
+                return true;
+            }
             case NoteState::Bypass: target = detected; return true;
             case NoteState::Auto:   default: return false;   // an unedited note is nearest: auto-tune decides
         }

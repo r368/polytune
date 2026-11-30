@@ -192,12 +192,16 @@ static double toneTest (const char* name, const std::vector<Tone>& tones, const 
 struct TestHooks : PitchHooks
 {
     std::vector<double> times; std::vector<int> counts; std::vector<float> firstMidi;
+    std::vector<std::vector<std::pair<float, float>>> voices; // per frame: (midi, amplitude)
     double t0 = 1.0, t1 = 2.0; float splitMidi = 51.0f, target = 57.0f;
-    void onDetected (double time, const float* m, int count) override
+    void onDetected (double time, const float* m, const float* a, int count) override
     {
         times.push_back (time); counts.push_back (count);
         float hi = NAN; for (int i = 0; i < count; ++i) if (! (m[i] <= hi)) hi = m[i];
         firstMidi.push_back (hi);
+        std::vector<std::pair<float, float>> v;
+        for (int i = 0; i < count; ++i) v.emplace_back (m[i], a != nullptr ? a[i] : NAN);
+        voices.push_back (std::move (v));
     }
     bool overrideTarget (double time, float midi, float& tgt) const override
     {
@@ -470,6 +474,86 @@ int main (int argc, char** argv)
         double md2 = 0; for (size_t i = 0; i < out.size(); ++i) md2 = std::max (md2, (double) std::fabs (out[i] - out2[i]));
         std::printf ("  timeline offset 10 s: first time %.6f, max |out diff| vs offset 0 = %.3g\n", hk2.times.front(), md2);
         check (std::fabs (hk2.times.front() - 10.0 - hk.times.front()) < 1e-9 && md2 == 0.0, "blockStartTime offset honoured");
+    }
+
+    // ---------------------------------------------------------------- 9. onDetected amplitudes
+    std::printf ("\n[9] PitchHooks: per-voice amplitudes (one note 12 dB quieter)\n");
+    {
+        // expected time-domain RMS of a makeTones() voice (sum of its harmonics' A^2 / 2)
+        auto voiceRms = [] (const Tone& t, double sr)
+        {
+            const double f0 = midiHz (t.midi + t.cents / 100.0);
+            double s = 0.0;
+            for (int k = 1; k <= t.harmonics && k * f0 <= sr * 0.45; ++k)
+            {
+                const double a = t.gain / std::pow ((double) k, 0.9) * (0.7 + 0.3 * std::cos (k * 1.3));
+                s += 0.5 * a * a;
+            }
+            return std::sqrt (s);
+        };
+        struct Case { const char* name; Tone loud, quiet; double sr; int q; };
+        const Case cases[] = {
+            { "harmonic C4 + E4 (-12 dB)",  { 60, 0, 8, 0.3 },  { 64, 0, 8, 0.3 / 3.98107 },  48000.0, 1 },
+            { "harmonic C3 + G3 (-12 dB)",  { 48, 30, 10, 0.3 }, { 55, -30, 10, 0.3 / 3.98107 }, 48000.0, 1 },
+            { "harmonic A3 + E4 (-12 dB) q0", { 57, 0, 8, 0.3 }, { 64, 10, 8, 0.3 / 3.98107 }, 44100.0, 0 },
+            { "harmonic E4 low, C5 loud",   { 72, 0, 6, 0.3 },  { 64, 0, 6, 0.3 / 3.98107 },  96000.0, 1 },
+        };
+        for (const auto& c : cases)
+        {
+            std::vector<float> in = makeTones ({ c.loud, c.quiet }, c.sr, 2.0);
+            TestHooks hk; hk.t0 = 1e9; hk.t1 = -1e9;
+            TunerParams p = cMajor(); p.hooks = &hk;
+            PolyTuner eng (c.q);
+            runTimeline (eng, in, c.sr, p, 256, 0.0);
+            const float mL = (float) (c.loud.midi + c.loud.cents / 100.0), mQ = (float) (c.quiet.midi + c.quiet.cents / 100.0);
+            double sL = 0, sQ = 0, qL = 0, qQ = 0, sR = 0, qR = 0; int n = 0, frames = 0;
+            for (size_t f = 0; f < hk.times.size(); ++f)
+            {
+                if (hk.times[f] < 0.3 || hk.times[f] > 1.7) continue;
+                ++frames;
+                float aL = NAN, aQ = NAN;
+                for (const auto& v : hk.voices[f])
+                {
+                    if (std::fabs (v.first - mL) < 0.3f) aL = v.second;
+                    if (std::fabs (v.first - mQ) < 0.3f) aQ = v.second;
+                }
+                if (! (aL > 0.0f && aQ > 0.0f)) continue;
+                const double dL = 20.0 * std::log10 ((double) aL), dQ = 20.0 * std::log10 ((double) aQ);
+                sL += dL; qL += dL * dL; sQ += dQ; qQ += dQ * dQ; sR += dL - dQ; qR += (dL - dQ) * (dL - dQ); ++n;
+            }
+            if (n < 10) { std::printf ("  %s: only %d/%d frames with both voices\n", c.name, n, frames); check (false, "both voices detected"); continue; }
+            const double mdL = sL / n, mdQ = sQ / n, mR = sR / n;
+            const double sdL = std::sqrt (std::max (0.0, qL / n - mdL * mdL)), sdQ = std::sqrt (std::max (0.0, qQ / n - mdQ * mdQ));
+            const double sdR = std::sqrt (std::max (0.0, qR / n - mR * mR));
+            const double eL = 20.0 * std::log10 (voiceRms (c.loud, c.sr)), eQ = 20.0 * std::log10 (voiceRms (c.quiet, c.sr));
+            std::printf ("  %-30s %3d/%3d frames: loud %.4f (%.2f dB, true %.2f, sd %.2f), quiet %.4f (%.2f dB, true %.2f, sd %.2f), ratio %.2f dB (sd %.2f)\n",
+                         c.name, n, frames, std::pow (10.0, mdL / 20.0), mdL, eL, sdL, std::pow (10.0, mdQ / 20.0), mdQ, eQ, sdQ, mR, sdR);
+            check (n >= frames * 9 / 10, "both voices reported in >= 90 % of the frames");
+            check (std::fabs (mR - 12.0) < 2.0, "voice amplitude ratio 12 dB +- 2 dB");
+            check (std::fabs (mdL - eL) < 1.0 && std::fabs (mdQ - eQ) < 2.0, "voice amplitudes near the true per-voice RMS (1 dB loud, 2 dB quiet)");
+            check (sdL < 0.5 && sdQ < 1.0, "amplitudes steady on steady notes (sd < 0.5 / 1.0 dB)");
+        }
+        // one full-scale sine reads its RMS; nullptr is never passed for count > 0
+        {
+            const double sr = 48000.0;
+            std::vector<float> in ((size_t) sr);
+            for (size_t i = 0; i < in.size(); ++i) in[i] = (float) std::sin (2.0 * kPi * 220.0 * (double) i / sr);
+            TestHooks hk; hk.t0 = 1e9; hk.t1 = -1e9;
+            TunerParams p = cMajor(); p.hooks = &hk;
+            PolyTuner eng (1);
+            runTimeline (eng, in, sr, p, 512, 0.0);
+            double s = 0, lo = 1e9, hi = 0; int n = 0; bool finite = true;
+            for (size_t f = 0; f < hk.times.size(); ++f)
+            {
+                for (const auto& v : hk.voices[f]) finite = finite && std::isfinite (v.second);
+                if (hk.times[f] < 0.15 || hk.times[f] > 0.85 || hk.voices[f].size() != 1) continue;
+                const double a = hk.voices[f][0].second;
+                s += a; lo = std::min (lo, a); hi = std::max (hi, a); ++n;
+            }
+            std::printf ("  full-scale 220 Hz sine: mean %.4f (min %.4f, max %.4f) over %d frames, expect 0.7071\n", n ? s / n : 0.0, lo, hi, n);
+            check (finite, "every reported voice has a finite amplitude");
+            check (n > 50 && std::fabs (s / n - 0.70711) < 0.02 && hi / lo < 1.02, "full-scale sine reads ~0.707, steady");
+        }
     }
 
     // ---------------------------------------------------------------- 7. CPU

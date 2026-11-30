@@ -75,6 +75,7 @@ private:
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> dryDelay { 1 << 16 };
     juce::SmoothedValue<float> wetGain, outGain;
 
+    bool wasPlaying = false;
     int activeMode = -1;
     int activeQuality = -1;
     double currentRate = 48000.0;

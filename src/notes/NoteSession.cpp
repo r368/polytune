@@ -17,6 +17,31 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 double quantTime (double t) { return (double) std::llround (t * 1.0e6) * 1.0e-6; }
 float quantPitch (float m) { return (float) std::lround (m * 256.0f) / 256.0f; }
 
+// level codec: |code| 1..127 <-> 2^((|code| - 1) * 15 / 126 - 14)
+constexpr double kLevelSteps = 126.0 / 15.0;   // codes per octave
+struct LevelLut
+{
+    float v[256];
+    LevelLut() { for (int c = -128; c < 128; ++c) v[c + 128] = c == 0 || c == -128 ? 0.0f : (float) ((c < 0 ? -1.0 : 1.0) * std::exp2 ((std::abs (c) - 1) / kLevelSteps - 14.0)); }
+};
+const LevelLut& levelLut() { static const LevelLut l; return l; }
+inline float decodeFast (int code) { return levelLut().v[code + 128]; }
+uint8_t encodeAmp (float a) { const int8_t c = encodeLevel (a); return (uint8_t) (c > 0 ? c : 0); }
+float quantAmp (float a) { return decodeFast (encodeAmp (a)); }
+
+// amplitude of a curve at time t: linear interpolation, held flat beyond the ends
+float curveAmpAt (const std::vector<PitchPoint>& c, double t)
+{
+    if (c.empty()) return 0.0f;
+    if (t <= c.front().time) return c.front().amp;
+    if (t >= c.back().time) return c.back().amp;
+    const auto it = std::upper_bound (c.begin(), c.end(), t, [] (double x, const PitchPoint& p) { return x < p.time; });
+    const PitchPoint& b = *it; const PitchPoint& a = *(it - 1);
+    const double dt = b.time - a.time;
+    const float f = dt > 0.0 ? (float) ((t - a.time) / dt) : 0.0f;
+    return a.amp + f * (b.amp - a.amp);
+}
+
 // ---------------------------------------------------------------------------------------
 //  Per-track analysis: L = 5-point median of the raw pitch, W = local box width (one vibrato
 //  period inside vibrato, smoothWidth elsewhere), C = box mean of L (the vibrato-free centre
@@ -141,6 +166,32 @@ float medianOf (std::vector<float>& v)
         r = 0.5f * (r + lo);
     }
     return r;
+}
+
+// Solves the n x n system M x = r (row-major, n <= 6), partial pivoting; M and r are destroyed.
+bool solveN (double* M, double* r, double* x, int n)
+{
+    for (int c = 0; c < n; ++c)
+    {
+        int piv = c;
+        for (int k = c + 1; k < n; ++k) if (std::fabs (M[k * n + c]) > std::fabs (M[piv * n + c])) piv = k;
+        if (std::fabs (M[piv * n + c]) < 1e-12) return false;
+        for (int k = 0; k < n; ++k) std::swap (M[c * n + k], M[piv * n + k]);
+        std::swap (r[c], r[piv]);
+        for (int k = c + 1; k < n; ++k)
+        {
+            const double f = M[k * n + c] / M[c * n + c];
+            for (int q = c; q < n; ++q) M[k * n + q] -= f * M[c * n + q];
+            r[k] -= f * r[c];
+        }
+    }
+    for (int c = n - 1; c >= 0; --c)
+    {
+        double sum = r[c];
+        for (int q = c + 1; q < n; ++q) sum -= M[c * n + q] * x[q];
+        x[c] = sum / M[c * n + c];
+    }
+    return true;
 }
 
 // Solves the 4x4 system M x = r (Gaussian elimination with partial pivoting).
@@ -446,6 +497,36 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         k = 0;
     }
 
+    // an onset scoop or a release fall at the edge of a track is part of the note it leads
+    // into / out of, not a note of its own: short, mostly linear and moving a lot
+    auto isEdgeRamp = [&] (const Seg& sg) {
+        if (sg.b < sg.a + 4) return true;
+        const double d = a.t[sg.b - 1] - a.t[sg.a];
+        if (d > 0.3) return false;
+        double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0;
+        const double tm = 0.5 * (a.t[sg.a] + a.t[sg.b - 1]);
+        for (size_t i = sg.a; i < sg.b; ++i)
+        {
+            const double x = a.t[i] - tm, y = a.L[i];
+            sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y;
+        }
+        const double nn = (double) (sg.b - sg.a), vx = nn * sxx - sx * sx, vy = nn * syy - sy * sy;
+        if (vx <= 1e-12 || vy <= 1e-12) return false;
+        const double slope = (nn * sxy - sx * sy) / vx, r2 = (nn * sxy - sx * sy) * (nn * sxy - sx * sy) / (vx * vy);
+        return std::fabs (slope) * d >= 0.5 && r2 >= 0.7;
+    };
+    while (segs.size() > 1 && isEdgeRamp (segs[0]))
+    {
+        segs[1].a = segs[0].a; segs[1].t0 = segs[0].t0;
+        segs.erase (segs.begin());
+    }
+    while (segs.size() > 1 && isEdgeRamp (segs.back()))
+    {
+        Seg& prev = segs[segs.size() - 2];
+        prev.b = segs.back().b; prev.t1 = segs.back().t1;
+        segs.pop_back();
+    }
+
     for (const Seg& s : segs)
     {
         Note nt;
@@ -485,14 +566,14 @@ std::vector<std::vector<PitchPoint>> linkTracks (const CaptureFrame* f, size_t n
             if (usedO[pr.o] || usedP[pr.p]) continue;
             usedO[pr.o] = usedP[pr.p] = true;
             Open& o = open[(size_t) pr.o];
-            tracks[o.track].push_back ({ fr.time, fr.midi[pr.p] });
+            tracks[o.track].push_back ({ fr.time, fr.midi[pr.p], fr.amp[pr.p] });
             o.lastT = fr.time; o.lastP = fr.midi[pr.p];
         }
         for (int p = 0; p < fr.count; ++p)
             if (! usedP[p])
             {
                 tracks.emplace_back();
-                tracks.back().push_back ({ fr.time, fr.midi[p] });
+                tracks.back().push_back ({ fr.time, fr.midi[p], fr.amp[p] });
                 open.push_back ({ tracks.size() - 1, fr.time, fr.midi[p] });
             }
     }
@@ -557,6 +638,437 @@ void assignLanes (std::vector<Note>& nts, std::vector<LaneState>& lanes)
     }
 }
 
+// ---------------------------------------------------------------------------------------
+//  Note analysis (Melodyne-style): stable portion, pitch centre ("flat line"), drift curve,
+//  vibrato. See analyseNote() for the pipeline.
+// ---------------------------------------------------------------------------------------
+
+// Least squares y ~ c0 + c1 dt + c2 dt^2 + a sin(w dt) + b cos(w dt) over [i0, i1), dt = t - tm,
+// for the K rates f0 + k df (one pass; e^{i w dt} advanced by rotations). Returns the best rate.
+struct RateFit { double f = 0.0, a = 0.0, b = 0.0, sse = 1e300, sseNoVib = 1e300; };
+
+RateFit scanRates (const std::vector<double>& t, const std::vector<double>& y, size_t i0, size_t i1, double tm,
+                   double f0, double df, int K, bool quad)
+{
+    constexpr int kMaxK = 32;
+    K = std::clamp (K, 1, kMaxK);
+    RateFit best;
+    double P[5] = {}, Y[3] = {}, Syy = 0.0;
+    double acc[kMaxK][11] = {};
+    for (size_t i = i0; i < i1; ++i)
+    {
+        const double dt = t[i] - tm, v = y[i], d2 = dt * dt;
+        P[0] += 1; P[1] += dt; P[2] += d2; P[3] += d2 * dt; P[4] += d2 * d2;
+        Y[0] += v; Y[1] += dt * v; Y[2] += d2 * v; Syy += v * v;
+        double zr = std::cos (2.0 * M_PI * f0 * dt), zi = std::sin (2.0 * M_PI * f0 * dt);
+        const double dr = std::cos (2.0 * M_PI * df * dt), di = std::sin (2.0 * M_PI * df * dt);
+        for (int k = 0; k < K; ++k)
+        {
+            double* q = acc[k];
+            q[0] += zi; q[1] += zr; q[2] += dt * zi; q[3] += dt * zr; q[4] += d2 * zi; q[5] += d2 * zr;
+            q[6] += zi * zi; q[7] += zi * zr; q[8] += zr * zr; q[9] += v * zi; q[10] += v * zr;
+            const double nr = zr * dr - zi * di;
+            zi = zr * di + zi * dr; zr = nr;
+        }
+    }
+    if (P[0] < 6) return best;
+    // parameters: c0, c1, [c2], a, b
+    const int np = quad ? 3 : 2;
+    {
+        double M[9], r[3], x[3];
+        for (int i = 0; i < np; ++i) { r[i] = Y[i]; for (int j = 0; j < np; ++j) M[i * np + j] = P[i + j]; }
+        double e = Syy - Y[0] * Y[0] / P[0];
+        if (solveN (M, r, x, np)) { e = Syy; for (int i = 0; i < np; ++i) e -= x[i] * Y[i]; }
+        best.sseNoVib = std::max (0.0, e);
+    }
+    for (int k = 0; k < K; ++k)
+    {
+        const double* q = acc[k];
+        const int n = np + 2;
+        const double qs[3] = { q[0], q[2], q[4] }, qc[3] = { q[1], q[3], q[5] };
+        double M[25], r0[5], r[5], x[5];
+        for (int i = 0; i < np; ++i)
+        {
+            for (int j = 0; j < np; ++j) M[i * n + j] = P[i + j];
+            M[i * n + np] = M[np * n + i] = qs[i];
+            M[i * n + np + 1] = M[(np + 1) * n + i] = qc[i];
+            r0[i] = Y[i];
+        }
+        M[np * n + np] = q[6]; M[np * n + np + 1] = M[(np + 1) * n + np] = q[7]; M[(np + 1) * n + np + 1] = q[8];
+        r0[np] = q[9]; r0[np + 1] = q[10];
+        for (int j = 0; j < n; ++j) r[j] = r0[j];
+        if (! solveN (M, r, x, n)) continue;
+        double sse = Syy;
+        for (int j = 0; j < n; ++j) sse -= x[j] * r0[j];
+        if (sse < best.sse) { best.sse = std::max (0.0, sse); best.f = f0 + df * k; best.a = x[np]; best.b = x[np + 1]; }
+    }
+    return best;
+}
+
+// Coarse-to-fine rate search in [fLo, fHi]; ok when the sinusoid is a real vibrato.
+struct Vib { bool ok = false; double f = 0.0, a = 0.0, b = 0.0, tm = 0.0; double depth() const { return std::hypot (a, b); } };
+
+Vib fitVibrato (const std::vector<double>& t, const std::vector<double>& y, size_t i0, size_t i1, double fLo, double fHi)
+{
+    Vib v;
+    if (i1 < i0 + 12) return v;
+    const double span = t[i1 - 1] - t[i0];
+    v.tm = 0.5 * (t[i0] + t[i1 - 1]);
+    double df = 0.25;
+    int K = std::max (1, (int) std::lround ((fHi - fLo) / df) + 1);
+    if (K > 32) { K = 32; df = (fHi - fLo) / 31.0; }
+    const bool quad = span >= 0.6;   // slow curvature only matters over longer spans
+    RateFit r = scanRates (t, y, i0, i1, v.tm, fLo, df, K, quad);
+    for (double fine : { 0.05, 0.01 })
+    {
+        if (r.sse >= 1e300) break;
+        const double lo = std::clamp (r.f - 5.0 * fine, fLo, std::max (fLo, fHi - 10.0 * fine));
+        const RateFit r2 = scanRates (t, y, i0, i1, v.tm, lo, fine, 11, quad);
+        if (r2.sse <= r.sse) r = r2;
+    }
+    if (r.sse >= 1e300) return v;
+    v.f = r.f; v.a = r.a; v.b = r.b;
+    const double A = v.depth();
+    v.ok = A >= 0.05 && A <= 1.6 && span * v.f >= 0.6 && r.sseNoVib > 0.0 && r.sse <= 0.6 * r.sseNoVib;
+    return v;
+}
+
+// Hinge fit at one end of a note: the points are given in order from the note edge inwards
+// (tau = distance from the edge, >= 0). Model: a linear ramp on the first p points that joins,
+// at the knee tau_p, a stable part (level + slope [+ vibrato sinusoid]). With vibrato two
+// variants compete: the sinusoid only on the stable part, or on the ramp too. The knee minimising
+// the squared error is chosen (all candidates in O(1) each via prefix sums); it counts as a
+// ramp when the ramp's excursion at the edge is >= thr and it explains enough of the error.
+struct Hinge { bool ramp = false; size_t knee = 0; double excursion = 0.0; };
+
+Hinge fitHinge (const std::vector<double>& tau, const std::vector<double>& y, const std::vector<double>& sn,
+                const std::vector<double>& cs, size_t m, bool vib, double thr)
+{
+    Hinge h;
+    if (m < 12) return h;
+    // prefix sums: 0:1 1:t 2:tt 3:y 4:ty 5:yy 6:s 7:c 8:ts 9:tc 10:ss 11:sc 12:cc 13:ys 14:yc
+    constexpr int Q = 15;
+    std::vector<std::array<double, Q>> S (m + 1);
+    S[0].fill (0.0);
+    for (size_t i = 0; i < m; ++i)
+    {
+        const double tt = tau[i], v = y[i], a = vib ? sn[i] : 0.0, b = vib ? cs[i] : 0.0;
+        const double d[Q] = { 1, tt, tt * tt, v, tt * v, v * v, a, b, tt * a, tt * b, a * a, a * b, b * b, v * a, v * b };
+        for (int q = 0; q < Q; ++q) S[i + 1][(size_t) q] = S[i][(size_t) q] + d[q];
+    }
+    const auto& T = S[m];
+    auto sse = [&] (size_t p, double& slope, bool vibOnRamp) -> double {
+        const auto& R = S[p];
+        double F[Q];
+        for (int q = 0; q < Q; ++q) F[q] = T[(size_t) q] - R[(size_t) q];
+        const double K = tau[p];
+        const double ru = R[1] - R[0] * K, ruu = R[2] - 2 * K * R[1] + R[0] * K * K, ruy = R[4] - K * R[3];
+        const double fu = F[1] - F[0] * K, fuu = F[2] - 2 * K * F[1] + F[0] * K * K, fuy = F[4] - K * F[3];
+        const double fus = F[8] - K * F[6], fuc = F[9] - K * F[7];
+        // parameters: r, d, s(ramp), a, b. The sinusoid sums run over the stable part, or over
+        // the whole window when it also rides on the ramp.
+        const double* V = vibOnRamp ? T.data() : F;
+        const double rus = vibOnRamp ? R[8] - K * R[6] : 0.0, ruc = vibOnRamp ? R[9] - K * R[7] : 0.0;
+        const double full[25] = { T[0], fu, ru, V[6], V[7],
+                                  fu, fuu, 0, fus, fuc,
+                                  ru, 0, ruu, rus, ruc,
+                                  V[6], fus, rus, V[10], V[11],
+                                  V[7], fuc, ruc, V[11], V[12] };
+        const double rhs[5] = { T[3], fuy, ruy, V[13], V[14] };
+        int idx[5], n = 0;
+        idx[n++] = 0; idx[n++] = 1;
+        if (p >= 2) idx[n++] = 2;
+        if (vib) { idx[n++] = 3; idx[n++] = 4; }
+        double M[25], r[5], x[5];
+        for (int i = 0; i < n; ++i) { r[i] = rhs[idx[i]]; for (int j = 0; j < n; ++j) M[i * n + j] = full[idx[i] * 5 + idx[j]]; }
+        if (! solveN (M, r, x, n)) return 1e300;
+        double e = T[5];
+        for (int i = 0; i < n; ++i) e -= x[i] * rhs[idx[i]];
+        slope = p >= 2 ? x[2] : 0.0;
+        return std::max (0.0, e);
+    };
+    double slope0 = 0.0;
+    const double e0 = sse (0, slope0, false);
+    const size_t pmin = 3, pmax = m - std::max<size_t> (8, (size_t) (0.3 * (double) m));
+    if (pmax < pmin || e0 >= 1e300) return h;
+    double best = 1e300, bestSlope = 0.0; size_t bp = 0;
+    auto tryKnee = [&] (size_t p) {
+        for (int variant = 0; variant < (vib ? 2 : 1); ++variant)
+        {
+            double sl = 0.0;
+            const double e = sse (p, sl, variant == 1);
+            if (e < best) { best = e; bp = p; bestSlope = sl; }
+        }
+    };
+    // coarse grid, then every candidate around the coarse optimum
+    const size_t step = std::max<size_t> (1, (pmax - pmin) / 24);
+    for (size_t p = pmin; p <= pmax; p += step) tryKnee (p);
+    if (step > 1 && best < 1e300)
+    {
+        const size_t c = bp, lo = c > pmin + step ? c - step : pmin, hi = std::min (pmax, c + step);
+        for (size_t p = lo; p <= hi; ++p) if (p != c) tryKnee (p);
+    }
+    if (best >= 1e300) return h;
+    h.excursion = std::fabs (bestSlope) * (tau[bp] - tau[0]);
+    // a ramp must explain a good part of the error and leave a well-fitting stable part
+    // (an unmodelled vibrato half-cycle at the edge looks like a ramp but leaves a large residual)
+    h.ramp = h.excursion >= thr && e0 - best >= 0.25 * e0 && std::sqrt (best / (double) m) <= 0.3 * h.excursion;
+    h.knee = bp;
+    return h;
+}
+
+// Weighted median (weights > 0).
+double weightedMedian (std::vector<std::pair<double, double>>& vw)
+{
+    if (vw.empty()) return 0.0;
+    std::sort (vw.begin(), vw.end());
+    double tot = 0.0;
+    for (const auto& p : vw) tot += p.second;
+    double acc = 0.0;
+    for (const auto& p : vw) { acc += p.second; if (acc >= 0.5 * tot) return p.first; }
+    return vw.back().first;
+}
+
+void analyseNoteImpl (Note& nt, const SegmentationConfig& cfg)
+{
+    const std::vector<PitchPoint>& cv = nt.curve;
+    const size_t n = cv.size();
+    nt.peakAmp = 0.0f;
+    for (const PitchPoint& p : cv) nt.peakAmp = std::max (nt.peakAmp, p.amp);
+    nt.vibratoDepthCents = 0.0f; nt.vibratoRateHz = 0.0f;
+    nt.drift.clear();
+    const double len = nt.end - nt.start;
+    auto middle60 = [&] { nt.stableStart = nt.start + 0.2 * len; nt.stableEnd = nt.end - 0.2 * len; };
+    if (n == 0) { middle60(); return; }
+
+    std::vector<double> t (n), raw (n), L (n), w (n);
+    for (size_t i = 0; i < n; ++i) { t[i] = cv[i].time; raw[i] = cv[i].midi; }
+    for (size_t i = 0; i < n; ++i)
+    {
+        float v5[5]; int k = 0;
+        const size_t lo = i >= 2 ? i - 2 : 0, hi = std::min (n - 1, i + 2);
+        for (size_t j = lo; j <= hi; ++j) v5[k++] = cv[j].midi;
+        for (int x = 1; x < k; ++x)
+            for (int y = x; y > 0 && v5[y - 1] > v5[y]; --y) std::swap (v5[y - 1], v5[y]);
+        L[i] = v5[k / 2];
+    }
+    for (size_t i = 0; i < n; ++i) w[i] = nt.peakAmp > 0.0f ? (double) cv[i].amp : 1.0;
+
+    const double tf = t[0], tl = t[n - 1], dur = tl - tf;
+    std::vector<double> vib (n, 0.0);   // fitted vibrato sinusoid inside the stable part
+    size_t s0 = 0, s1 = n;              // stable points [s0, s1)
+    bool rampOn = false, rampOff = false;
+
+    if (n >= 12 && dur > 0.0)
+    {
+        // ---- 1. global vibrato rate on the trimmed core (at most the central 1.2 s)
+        const double trim = std::min (0.04, 0.15 * dur);
+        double ca = tf + trim, cb = tl - trim;
+        if (cb - ca > 1.2) { const double mid = 0.5 * (ca + cb); ca = mid - 0.6; cb = mid + 0.6; }
+        auto idxAt = [&] (double x) { return (size_t) (std::lower_bound (t.begin(), t.end(), x) - t.begin()); };
+        Vib g = fitVibrato (t, L, idxAt (ca), idxAt (cb + 1e-9), 3.5, 8.5);
+        if (! g.ok)   // ramps may spoil the fit of a short core: try the middle 60%
+            g = fitVibrato (t, L, idxAt (tf + 0.2 * dur), idxAt (tl - 0.2 * dur + 1e-9), 3.5, 8.5);
+
+        // ---- 2. onset / release ramps (hinge fits), twice: the second pass uses the rate
+        // refitted on the stable part and keeps each window clear of the other end's ramp
+        const double Wd = std::min (cfg.rampWindow, 0.6 * dur), thr = cfg.rampCents / 100.0;
+        std::vector<double> tau, yy, sn, cs;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const size_t limOn = rampOff ? s1 : n, limOff = rampOn ? s0 : 0;
+            const double wv = 2.0 * M_PI * g.f;
+            // onset
+            {
+                tau.clear(); yy.clear(); sn.clear(); cs.clear();
+                for (size_t i = 0; i < limOn && t[i] - tf <= Wd; ++i)
+                {
+                    tau.push_back (t[i] - tf); yy.push_back (L[i]);
+                    sn.push_back (std::sin (wv * (t[i] - tf))); cs.push_back (std::cos (wv * (t[i] - tf)));
+                }
+                const Hinge h = fitHinge (tau, yy, sn, cs, tau.size(), g.ok, thr);
+                rampOn = h.ramp; s0 = h.ramp ? h.knee : 0;
+            }
+            // release (points from the end backwards)
+            {
+                tau.clear(); yy.clear(); sn.clear(); cs.clear();
+                for (size_t i = n; i-- > limOff && tl - t[i] <= Wd;)
+                {
+                    tau.push_back (tl - t[i]); yy.push_back (L[i]);
+                    sn.push_back (std::sin (wv * (t[i] - tf))); cs.push_back (std::cos (wv * (t[i] - tf)));
+                }
+                const Hinge h = fitHinge (tau, yy, sn, cs, tau.size(), g.ok, thr);
+                rampOff = h.ramp; s1 = h.ramp ? n - h.knee : n;
+            }
+            if (s1 <= s0 + 1) { rampOn = rampOff = false; s0 = 0; s1 = n; }
+            if (pass == 0 && ! rampOn && ! rampOff) break;   // nothing to refine
+            if (pass == 0 && s1 > s0 + 12)
+            {
+                size_t a0 = s0, a1 = s1;   // at most the central 1.2 s of the stable part
+                if (t[a1 - 1] - t[a0] > 1.2)
+                {
+                    const double mid = 0.5 * (t[a0] + t[a1 - 1]);
+                    a0 = idxAt (mid - 0.6); a1 = idxAt (mid + 0.6);
+                }
+                const Vib g2 = g.ok ? fitVibrato (t, L, a0, a1, std::max (3.0, g.f - 0.5), std::min (9.0, g.f + 0.5))
+                                    : fitVibrato (t, L, a0, a1, 3.5, 8.5);
+                if (g2.ok) g = g2;
+            }
+        }
+    }
+
+    nt.stableStart = rampOn ? std::max (nt.start, t[s0]) : nt.start;
+    nt.stableEnd = rampOff ? std::min (nt.end, t[s1 - 1]) : nt.end;
+    if (nt.stableEnd - nt.stableStart < std::max (0.2 * len, 0.02))
+    {
+        middle60();
+        s0 = (size_t) (std::lower_bound (t.begin(), t.end(), nt.stableStart) - t.begin());
+        s1 = (size_t) (std::upper_bound (t.begin(), t.end(), nt.stableEnd) - t.begin());
+        if (s1 <= s0) { s0 = 0; s1 = n; }
+    }
+
+    // ---- 3. vibrato inside the stable part: local fits on windows of <= 0.8 s
+    auto stableVibrato = [&] {
+    std::fill (vib.begin(), vib.end(), 0.0);
+    nt.vibratoDepthCents = 0.0f; nt.vibratoRateHz = 0.0f;
+    double depthSum = 0.0, rateSum = 0.0, wSum = 0.0;
+    if (s1 > s0 + 12)
+    {
+        const double span = t[s1 - 1] - t[s0];
+        const int nw = std::max (1, (int) std::ceil (span / 0.8));
+        size_t a = s0;
+        for (int k = 0; k < nw; ++k)
+        {
+            const double tEnd = t[s0] + span * (double) (k + 1) / nw;
+            size_t b = k + 1 == nw ? s1 : (size_t) (std::upper_bound (t.begin() + (long) a, t.begin() + (long) s1, tEnd) - t.begin());
+            const Vib v = fitVibrato (t, L, a, b, 3.5, 8.5);
+            if (v.ok)
+            {
+                const double wv = 2.0 * M_PI * v.f;
+                for (size_t i = a; i < b; ++i) vib[i] = v.a * std::sin (wv * (t[i] - v.tm)) + v.b * std::cos (wv * (t[i] - v.tm));
+                const double cnt = (double) (b - a);
+                depthSum += v.depth() * cnt; rateSum += v.f * cnt;
+            }
+            wSum += (double) (b - a);
+            a = b;
+        }
+    }
+    if (depthSum > 0.0 && wSum > 0.0)
+    {
+        // report only if most of the stable part vibrates
+        double vibPts = 0.0;
+        for (size_t i = s0; i < s1; ++i) if (vib[i] != 0.0) vibPts += 1.0;
+        if (vibPts >= 0.5 * wSum)
+        {
+            nt.vibratoDepthCents = (float) (100.0 * depthSum / vibPts);
+            nt.vibratoRateHz = (float) (rateSum / vibPts);
+        }
+    }
+    };
+    stableVibrato();
+
+    // ---- 3b. eased ramps: the hinge knee of a curved approach lies where the curve bends,
+    // still short of settling. Move each detected knee inwards while the vibrato-compensated
+    // pitch (3-point median) deviates from the local stable level (median over the next
+    // 40..200 ms) by more than half the ramp threshold; at most a quarter of the stable part.
+    if (rampOn || rampOff)
+    {
+        const double thrIn = 0.5 * cfg.rampCents / 100.0;
+        auto V = [&] (size_t i) { return L[i] - vib[i]; };
+        auto med3 = [&] (size_t i) { double d[3] = { V (i - 1), V (i), V (i + 1) }; std::sort (d, d + 3); return d[1]; };
+        auto level = [&] (double ta, double tb) {
+            std::vector<double> v;
+            for (size_t i = s0; i < s1; ++i) if (t[i] >= ta && t[i] <= tb) v.push_back (V (i));
+            if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+            std::nth_element (v.begin(), v.begin() + (long) (v.size() / 2), v.end());
+            return v[v.size() / 2];
+        };
+        const size_t maxMove = (s1 - s0) / 4;
+        if (rampOn && s0 > 0)
+        {
+            const double ref = level (t[s0] + 0.04, t[s0] + 0.20);
+            for (size_t k = 0; k < maxMove && s0 + 2 < s1 && std::isfinite (ref) && std::fabs (med3 (s0) - ref) > thrIn; ++k) ++s0;
+        }
+        if (rampOff && s1 < n)
+        {
+            const double ref = level (t[s1 - 1] - 0.20, t[s1 - 1] - 0.04);
+            for (size_t k = 0; k < maxMove && s1 > s0 + 3 && std::isfinite (ref) && std::fabs (med3 (s1 - 1) - ref) > thrIn; ++k) --s1;
+        }
+        if (rampOn) nt.stableStart = std::max (nt.start, t[s0]);
+        if (rampOff) nt.stableEnd = std::min (nt.end, t[s1 - 1]);
+    }
+
+    // ---- 4. centre: amplitude-weighted, vibrato-compensated, stable part only; weighted median
+    // then weighted mean of the values within half a semitone of it (rejects glitches)
+    auto centre = [&] {
+        std::vector<std::pair<double, double>> vw;
+        double wt = 0.0;
+        for (size_t i = s0; i < s1; ++i) wt += w[i];
+        for (size_t i = s0; i < s1; ++i) vw.push_back ({ raw[i] - vib[i], wt > 0.0 ? std::max (w[i], 1e-9) : 1.0 });
+        const double med = weightedMedian (vw);
+        double sx = 0.0, sw = 0.0;
+        for (const auto& p : vw) if (std::fabs (p.first - med) <= 0.5) { sx += p.first * p.second; sw += p.second; }
+        nt.originalCentre = (float) (sw > 0.0 ? sx / sw : med);
+    };
+    centre();
+
+    // ---- 4b. "nothing stable": if most of the supposedly stable part is further than the ramp
+    // threshold from the centre (e.g. a pure rise and fall), use the middle 60% instead
+    if (s1 > s0 && ! (nt.stableStart == nt.start + 0.2 * len && nt.stableEnd == nt.end - 0.2 * len))
+    {
+        // ... or if a short leftover between two ramps still moves a lot (10..90% range)
+        size_t near = 0;
+        std::vector<double> v;
+        for (size_t i = s0; i < s1; ++i)
+        {
+            v.push_back (L[i] - vib[i]);
+            if (std::fabs (v.back() - nt.originalCentre) <= cfg.rampCents / 100.0) ++near;
+        }
+        std::sort (v.begin(), v.end());
+        const double range = v[(v.size() * 9) / 10 - (v.size() >= 10 ? 1 : 0)] - v[v.size() / 10];
+        const bool shortMoving = nt.stableEnd - nt.stableStart < 0.4 * len && range > 2.0 * cfg.rampCents / 100.0;
+        const bool tooShort = nt.stableEnd - nt.stableStart < std::max (0.2 * len, 0.02);   // e.g. after 3b
+        if (2 * near < s1 - s0 || shortMoving || tooShort)
+        {
+            middle60();
+            s0 = (size_t) (std::lower_bound (t.begin(), t.end(), nt.stableStart) - t.begin());
+            s1 = (size_t) (std::upper_bound (t.begin(), t.end(), nt.stableEnd) - t.begin());
+            if (s1 <= s0) { s0 = 0; s1 = n; }
+            stableVibrato();
+            centre();
+        }
+    }
+
+
+    // ---- 5. drift: vibrato-compensated pitch (L minus the fitted sinusoid), box over one
+    // vibrato period (or driftNoVibrato), then a driftSmooth box, sampled every kDriftStep
+    {
+        std::vector<double> V (n), B (n), P (n + 1, 0.0);
+        for (size_t i = 0; i < n; ++i) V[i] = L[i] - vib[i];
+        auto boxMean = [&] (const std::vector<double>& src, double c, double width, size_t nearest) {
+            const double lo = c - 0.5 * width, hi = c + 0.5 * width;
+            const size_t a = (size_t) (std::lower_bound (t.begin(), t.end(), lo) - t.begin());
+            const size_t b = (size_t) (std::upper_bound (t.begin(), t.end(), hi) - t.begin());
+            if (b <= a) return src[std::min (nearest, n - 1)];
+            return (P[b] - P[a]) / (double) (b - a);
+        };
+        const double W1 = nt.vibratoRateHz > 0.0f ? 1.0 / nt.vibratoRateHz : cfg.driftNoVibrato;
+        for (size_t i = 0; i < n; ++i) P[i + 1] = P[i] + V[i];
+        for (size_t i = 0; i < n; ++i) B[i] = boxMean (V, t[i], W1, i);
+        for (size_t i = 0; i < n; ++i) P[i + 1] = P[i] + B[i];
+        const size_t N = dur > 0.0 ? (size_t) std::ceil (dur / kDriftStep - 1e-9) + 1 : 1;
+        nt.drift.reserve (N);
+        size_t near = 0;
+        for (size_t k = 0; k < N; ++k)
+        {
+            const double g = tf + (double) k * kDriftStep;
+            while (near + 1 < n && t[near + 1] <= g) ++near;
+            const float v = quantPitch ((float) boxMean (B, g, cfg.driftSmooth, near));
+            nt.drift.push_back ({ g, v, curveAmpAt (cv, g) });
+        }
+    }
+}
+
 // ---- binary helpers -------------------------------------------------------------------
 struct Writer
 {
@@ -591,19 +1103,35 @@ struct Reader
 };
 
 constexpr char kMagic[4] = { 'P', 'T', 'N', 'S' };
-constexpr uint8_t kVersion = 1;
+constexpr uint8_t kVersion = 2;
 
 } // namespace
 
 // =======================================================================================
 
+void analyseNote (Note& note, const SegmentationConfig& cfg) { analyseNoteImpl (note, cfg); }
+
 float estimateCentre (const std::vector<PitchPoint>& curve, const SegmentationConfig& cfg)
 {
     if (curve.empty()) return 0.0f;
-    Analysis a;
-    analyse (curve.data(), curve.size(), cfg, a);
-    return noteModel (a, 0, curve.size(), cfg).centre;
+    Note nt;
+    nt.start = curve.front().time; nt.end = curve.back().time;
+    nt.curve = curve;
+    analyseNoteImpl (nt, cfg);
+    return nt.originalCentre;
 }
+
+int8_t encodeLevel (float x)
+{
+    if (! std::isfinite (x)) return 0;
+    const double m = std::fabs ((double) x);
+    if (m < std::exp2 (-14.0 - 0.5 / kLevelSteps)) return 0;
+    const long q = std::lround ((std::log2 (m) + 14.0) * kLevelSteps) + 1;
+    const int c = (int) std::clamp (q, 1L, 127L);
+    return (int8_t) (x < 0.0f ? -c : c);
+}
+
+float decodeLevel (int8_t code) { return decodeFast (code); }
 
 NoteSession::NoteSession (SegmentationConfig cfg) : cfg_ (cfg) {}
 NoteSession::~NoteSession() = default;
@@ -613,6 +1141,7 @@ NoteSession& NoteSession::operator= (const NoteSession& o)
     if (this == &o) return *this;
     OverrideStore* keep = store_;
     cfg_ = o.cfg_; frames_ = o.frames_; notes_ = o.notes_; nextId_ = o.nextId_;
+    wave_ = o.wave_; waveValid_ = o.waveValid_; waveTakeOpen_ = false; waveTakeLast_ = 0;
     revision_ = o.revision_ + 1; tableVersion_ = o.tableVersion_; dirty_ = o.dirty_;
     dirty0_ = o.dirty0_; dirty1_ = o.dirty1_; takeOpen_ = false; takeLast_ = 0.0;
     tableDirty_ = true; store_ = keep; // a copy never publishes into the source's store
@@ -664,9 +1193,9 @@ void NoteSession::addFrames (const CaptureFrame* in, size_t count)
             f.count = std::clamp (f.count, 0, CaptureFrame::kMaxVoices);
             int m = 0;
             for (int k = 0; k < f.count; ++k)
-                if (std::isfinite (f.midi[k])) f.midi[m++] = quantPitch (f.midi[k]);
+                if (std::isfinite (f.midi[k])) { f.amp[m] = quantAmp (f.amp[k]); f.midi[m++] = quantPitch (f.midi[k]); }
             f.count = m;
-            for (int k = m; k < CaptureFrame::kMaxVoices; ++k) f.midi[k] = 0.0f;
+            for (int k = m; k < CaptureFrame::kMaxVoices; ++k) { f.midi[k] = 0.0f; f.amp[k] = 0.0f; }
         }
         const bool cont = takeOpen_ && q[0].time >= takeLast_ && q[0].time - takeLast_ <= cfg_.takeGap;
         const double lo = cont ? takeLast_ : q[0].time;
@@ -679,7 +1208,174 @@ void NoteSession::addFrames (const CaptureFrame* in, size_t count)
     if (count > 0) ++revision_;
 }
 
-void NoteSession::endTake() { takeOpen_ = false; }
+void NoteSession::endTake() { takeOpen_ = false; waveTakeOpen_ = false; }
+
+// ---------------------------------------------------------------------------------------
+//  Waveform
+// ---------------------------------------------------------------------------------------
+namespace {
+inline int64_t floorDiv (int64_t a, int64_t b) { const int64_t q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
+}
+
+void NoteSession::writeWave (int64_t k0, int64_t k1, const int8_t* codes)
+{
+    if (k1 < k0) return;
+    auto updateBlocks = [] (WaveChunk& c, int lo, int hi) {
+        for (int b = lo / kBlock; b <= hi / kBlock; ++b)
+        {
+            int mn = 127, mx = -127;
+            for (int i = b * kBlock; i < (b + 1) * kBlock; ++i) { mn = std::min (mn, (int) c.v[(size_t) (2 * i)]); mx = std::max (mx, (int) c.v[(size_t) (2 * i + 1)]); }
+            c.sum[(size_t) (2 * b)] = (int8_t) mn; c.sum[(size_t) (2 * b + 1)] = (int8_t) mx;
+        }
+    };
+    if (codes == nullptr)
+    {
+        for (auto it = wave_.lower_bound (floorDiv (k0, kChunk)); it != wave_.end() && it->first * kChunk <= k1;)
+        {
+            const int64_t base = it->first * kChunk;
+            const int lo = (int) (std::max (k0, base) - base), hi = (int) (std::min (k1, base + kChunk - 1) - base);
+            WaveChunk& c = it->second;
+            for (int i = lo; i <= hi; ++i)
+                if (c.v[(size_t) (2 * i)] <= c.v[(size_t) (2 * i + 1)])
+                {
+                    c.v[(size_t) (2 * i)] = 127; c.v[(size_t) (2 * i + 1)] = -127;
+                    --c.valid; --waveValid_;
+                }
+            if (c.valid == 0) it = wave_.erase (it);
+            else { updateBlocks (c, lo, hi); ++it; }
+        }
+        return;
+    }
+    for (int64_t k = k0; k <= k1;)
+    {
+        const int64_t ci = floorDiv (k, kChunk), base = ci * kChunk;
+        const int64_t last = std::min (k1, base + kChunk - 1);
+        auto it = wave_.find (ci);
+        bool any = false;
+        for (int64_t q = k; q <= last && ! any; ++q) any = codes[2 * (q - k0)] <= codes[2 * (q - k0) + 1];
+        if (it == wave_.end())
+        {
+            if (! any) { k = last + 1; continue; }
+            it = wave_.emplace (ci, WaveChunk {}).first;
+        }
+        WaveChunk& c = it->second;
+        for (int64_t q = k; q <= last; ++q)
+        {
+            const size_t i = (size_t) (q - base);
+            const int8_t mn = codes[2 * (q - k0)], mx = codes[2 * (q - k0) + 1];
+            const bool was = c.v[2 * i] <= c.v[2 * i + 1], now = mn <= mx;
+            c.v[2 * i] = now ? mn : (int8_t) 127; c.v[2 * i + 1] = now ? mx : (int8_t) -127;
+            if (was != now) { c.valid += now ? 1 : -1; if (now) ++waveValid_; else --waveValid_; }
+        }
+        if (c.valid == 0) wave_.erase (it);
+        else updateBlocks (c, (int) (k - base), (int) (last - base));
+        k = last + 1;
+    }
+}
+
+void NoteSession::waveRange (int64_t k0, int64_t k1, int& mn, int& mx) const
+{
+    mn = 127; mx = -127;
+    for (auto it = wave_.lower_bound (floorDiv (k0, kChunk)); it != wave_.end() && it->first * kChunk <= k1; ++it)
+    {
+        const int64_t base = it->first * kChunk;
+        int lo = (int) (std::max (k0, base) - base);
+        const int hi = (int) (std::min (k1, base + kChunk - 1) - base);
+        const WaveChunk& c = it->second;
+        while (lo <= hi)
+        {
+            if (lo % kBlock == 0 && lo + kBlock - 1 <= hi)
+            {
+                const size_t b = (size_t) (lo / kBlock);
+                mn = std::min (mn, (int) c.sum[2 * b]); mx = std::max (mx, (int) c.sum[2 * b + 1]);
+                lo += kBlock;
+            }
+            else
+            {
+                mn = std::min (mn, (int) c.v[(size_t) (2 * lo)]); mx = std::max (mx, (int) c.v[(size_t) (2 * lo + 1)]);
+                ++lo;
+            }
+        }
+    }
+}
+
+void NoteSession::addWaveform (const WaveBin* in, size_t count)
+{
+    const int64_t gap = (int64_t) std::llround (cfg_.takeGap * kWaveBinsPerSecond);
+    std::vector<int8_t> codes;
+    for (size_t i = 0; i < count;)
+    {
+        size_t j = i + 1;
+        while (j < count && in[j].bin >= in[j - 1].bin && in[j].bin - in[j - 1].bin <= gap) ++j;
+        const bool cont = waveTakeOpen_ && in[i].bin >= waveTakeLast_ && in[i].bin - waveTakeLast_ <= gap;
+        const int64_t lo = cont ? waveTakeLast_ + 1 : in[i].bin, hi = in[j - 1].bin;
+        if (hi >= lo) codes.assign ((size_t) (2 * (hi - lo + 1)), 0); else codes.clear();
+        for (size_t q = 0; q + 1 < codes.size(); q += 2) { codes[q] = 127; codes[q + 1] = -127; }
+        for (size_t k = i; k < j; ++k)
+        {
+            if (! (in[k].mn <= in[k].mx)) continue;
+            int mn = encodeLevel (in[k].mn), mx = encodeLevel (in[k].mx);
+            if (in[k].bin < lo)
+            {   // the bin the previous batch ended with, completed again: merge
+                int omn, omx;
+                waveRange (in[k].bin, in[k].bin, omn, omx);
+                const int8_t c2[2] = { (int8_t) std::min (mn, omn), (int8_t) std::max (mx, omx) };
+                writeWave (in[k].bin, in[k].bin, c2);
+                continue;
+            }
+            const size_t o = (size_t) (2 * (in[k].bin - lo));
+            codes[o] = (int8_t) std::min (mn, (int) codes[o]);
+            codes[o + 1] = (int8_t) std::max (mx, (int) codes[o + 1]);
+        }
+        if (hi >= lo) writeWave (lo, hi, codes.data());
+        waveTakeLast_ = cont ? std::max (waveTakeLast_, hi) : hi;
+        waveTakeOpen_ = true;
+        i = j;
+    }
+    if (count > 0) ++revision_;
+}
+
+void NoteSession::waveform (double t0, double t1, int bins, std::vector<std::pair<float, float>>& out) const
+{
+    out.assign ((size_t) std::max (0, bins), { 0.0f, 0.0f });
+    if (bins <= 0 || ! (t1 > t0) || wave_.empty()) return;
+    const int64_t first = wave_.begin()->first * kChunk, last = (wave_.rbegin()->first + 1) * kChunk - 1;
+    const double span = t1 - t0;
+    for (int j = 0; j < bins; ++j)
+    {
+        const double a = t0 + span * (double) j / (double) bins, b = t0 + span * (double) (j + 1) / (double) bins;
+        const int64_t ka = waveBinOf (a);
+        int64_t kb = (int64_t) std::ceil (b * kWaveBinsPerSecond - 1.0e-6) - 1;
+        if (kb < ka) kb = ka;
+        if (kb < first || ka > last) continue;
+        int mn, mx;
+        waveRange (ka, kb, mn, mx);
+        if (mn <= mx) out[(size_t) j] = { decodeFast (mn), decodeFast (mx) };
+    }
+}
+
+bool NoteSession::waveformExtent (double& t0, double& t1) const
+{
+    if (wave_.empty()) return false;
+    const auto& f = *wave_.begin(); const auto& l = *wave_.rbegin();
+    int i0 = 0, i1 = kChunk - 1;
+    while (f.second.v[(size_t) (2 * i0)] > f.second.v[(size_t) (2 * i0 + 1)]) ++i0;
+    while (l.second.v[(size_t) (2 * i1)] > l.second.v[(size_t) (2 * i1 + 1)]) --i1;
+    t0 = (double) (f.first * kChunk + i0) / kWaveBinsPerSecond;
+    t1 = (double) (l.first * kChunk + i1 + 1) / kWaveBinsPerSecond;
+    return true;
+}
+
+float NoteSession::noteEnvelope (const Note& note, double t) const
+{
+    if (! (t >= note.start && t < note.end)) return 0.0f;
+    if (note.peakAmp > 0.0f) return curveAmpAt (note.curve, t);
+    const int64_t k = waveBinOf (t);
+    int mn, mx;
+    waveRange (k - 2, k + 2, mn, mx);
+    if (mn > mx) return 0.0f;
+    return std::max (std::fabs (decodeFast (mn)), std::fabs (decodeFast (mx)));
+}
 
 size_t NoteSession::firstFrameAtOrAfter (double time) const
 {
@@ -738,6 +1434,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all)
         }
         auto tracks = linkTracks (frames_.data() + fa, fb - fa, cfg_);
         for (const auto& tr : tracks) segmentTrack (tr, cfg_, halfHop, fresh);
+        for (Note& nt : fresh) { analyseNoteImpl (nt, cfg_); nt.editedPitch = nt.originalCentre; }
     }
 
     // lanes as left by the kept notes before the range
@@ -788,7 +1485,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all)
         if (bestOld[i] >= 0)
         {
             const Note& o = old[(size_t) bestOld[i]];
-            nt.state = o.state; nt.flatten = o.flatten;
+            nt.state = o.state; nt.modScale = o.modScale; nt.driftScale = o.driftScale;
             nt.editedPitch = o.state == NoteState::Auto ? nt.originalCentre : o.editedPitch;
         }
     }
@@ -851,12 +1548,39 @@ bool NoteSession::setEditedPitch (uint32_t id, float midi)
     return true;
 }
 
+namespace {
+void makeManual (Note& nt)
+{
+    if (nt.state == NoteState::Auto) { nt.state = NoteState::Manual; nt.editedPitch = nt.originalCentre; }
+}
+}
+
+bool NoteSession::setModulation (uint32_t id, float scale)
+{
+    Note* nt = find (id);
+    if (nt == nullptr || ! std::isfinite (scale)) return false;
+    nt->modScale = std::clamp (scale, 0.0f, 2.0f);
+    makeManual (*nt);
+    touch();
+    return true;
+}
+
+bool NoteSession::setDrift (uint32_t id, float scale)
+{
+    Note* nt = find (id);
+    if (nt == nullptr || ! std::isfinite (scale)) return false;
+    nt->driftScale = std::clamp (scale, 0.0f, 2.0f);
+    makeManual (*nt);
+    touch();
+    return true;
+}
+
 bool NoteSession::setFlatten (uint32_t id, float amount)
 {
     Note* nt = find (id);
     if (nt == nullptr || ! std::isfinite (amount)) return false;
-    nt->flatten = std::clamp (amount, 0.0f, 1.0f);
-    if (nt->state == NoteState::Auto) nt->state = NoteState::Manual;
+    nt->modScale = nt->driftScale = 1.0f - std::clamp (amount, 0.0f, 1.0f);
+    makeManual (*nt);
     touch();
     return true;
 }
@@ -874,14 +1598,14 @@ bool NoteSession::resetNote (uint32_t id)
 {
     Note* nt = find (id);
     if (nt == nullptr) return false;
-    nt->state = NoteState::Auto; nt->editedPitch = nt->originalCentre; nt->flatten = 0.0f;
+    nt->state = NoteState::Auto; nt->editedPitch = nt->originalCentre; nt->modScale = nt->driftScale = 1.0f;
     touch();
     return true;
 }
 
 void NoteSession::resetAll()
 {
-    for (Note& nt : notes_) { nt.state = NoteState::Auto; nt.editedPitch = nt.originalCentre; nt.flatten = 0.0f; }
+    for (Note& nt : notes_) { nt.state = NoteState::Auto; nt.editedPitch = nt.originalCentre; nt.modScale = nt.driftScale = 1.0f; }
     touch();
 }
 
@@ -899,7 +1623,7 @@ uint32_t NoteSession::split (uint32_t id, double time)
     nt->end = time;
     for (Note* p : { nt, &right })
     {
-        p->originalCentre = estimateCentre (p->curve, cfg_);
+        analyseNoteImpl (*p, cfg_);
         if (p->state == NoteState::Auto) p->editedPitch = p->originalCentre;
     }
     const uint32_t rid = right.id;
@@ -919,11 +1643,11 @@ bool NoteSession::merge (uint32_t idA, uint32_t idB)
     Note m = *a;
     if (a->state == NoteState::Auto && b->state != NoteState::Auto)
     {
-        m.state = b->state; m.editedPitch = b->editedPitch; m.flatten = b->flatten;
+        m.state = b->state; m.editedPitch = b->editedPitch; m.modScale = b->modScale; m.driftScale = b->driftScale;
     }
     m.end = std::max (a->end, b->end);
     m.curve.insert (m.curve.end(), b->curve.begin(), b->curve.end());
-    m.originalCentre = estimateCentre (m.curve, cfg_);
+    analyseNoteImpl (m, cfg_);
     if (m.state == NoteState::Auto) m.editedPitch = m.originalCentre;
     const uint32_t bid = b->id;
     *a = std::move (m);
@@ -940,6 +1664,11 @@ void NoteSession::deleteRange (double t0, double t1)
     const size_t b = (size_t) (std::upper_bound (frames_.begin(), frames_.end(), t1, [] (double t, const CaptureFrame& x) { return t < x.time; }) - frames_.begin());
     frames_.erase (frames_.begin() + (long) a, frames_.begin() + (long) std::max (a, b));
     takeOpen_ = false;
+    waveTakeOpen_ = false;
+    {   // waveform bins entirely inside [t0, t1]
+        const int64_t k0 = (int64_t) std::ceil (t0 * kWaveBinsPerSecond - 1e-6), k1 = (int64_t) std::floor (t1 * kWaveBinsPerSecond + 1e-6) - 1;
+        if (k1 >= k0) writeWave (k0, k1, nullptr);
+    }
     markDirty (t0, t1);
     segmentPending();
 }
@@ -947,17 +1676,27 @@ void NoteSession::deleteRange (double t0, double t1)
 void NoteSession::clear()
 {
     frames_.clear(); notes_.clear();
+    wave_.clear(); waveValid_ = 0; waveTakeOpen_ = false;
     dirty_ = false; takeOpen_ = false;
     touch();
 }
 
 // ---------------------------------------------------------------------------------------
-//  Persistence. Format v1 (little endian, varints = LEB128, svar = zig-zag LEB128):
-//   "PTNS" u8 version | var nFrames | per frame: svar dTimeUs, u8 count, count x svar dPitch
-//   (pitch in 1/256 semitone, delta to the same slot of the previous frame)
+//  Persistence (little endian, varints = LEB128, svar = zig-zag LEB128).
+//  v2:
+//   "PTNS" u8 2 | var nFrames | per frame: svar dTimeUs, u8 count, count x (svar dPitch, u8 ampCode)
+//     (pitch in 1/256 semitone, delta to the same slot of the previous frame; ampCode = 8-bit
+//     level code, 0 = unknown)
 //   | var nextId | var nNotes | per note: var id, var voice, f64 start, f64 end, f32 centre,
-//   f32 edited, f32 flatten, u8 state, var nPoints, nPoints x var ((dFrameIndex << 3) | slot)
+//     f32 edited, f32 modScale, f32 driftScale, u8 state, f64 stableStart, f64 stableEnd,
+//     f32 vibDepth, f32 vibRate, f32 peakAmp, var nPoints, nPoints x var ((dFrameIndex << 3) | slot),
+//     var nDrift, [f64 driftT0, nDrift x svar dDrift (1/256 semitone)]
+//   | var nWaveRuns | per run: svar (firstBin - previous run's end), var nBins, 2 x nBins
+//     level codes (min, max)
 //   | u8 dirty, f64 d0, f64 d1
+//  v1: frames without ampCode; notes: id, voice, start, end, centre, edited, f32 flatten,
+//  state, points; no waveform. Loaded with modScale = driftScale = 1 - flatten and the
+//  analysis recomputed.
 // ---------------------------------------------------------------------------------------
 std::string NoteSession::serialize() const
 {
@@ -969,7 +1708,7 @@ std::string NoteSession::serialize() const
         return copy.serialize();
     }
     Writer w;
-    w.s.reserve (frames_.size() * 5 + notes_.size() * 64 + 64);
+    w.s.reserve (frames_.size() * 6 + notes_.size() * 120 + waveValid_ * 2 + 64);
     for (char c : kMagic) w.u8 ((uint8_t) c);
     w.u8 (kVersion);
     w.var (frames_.size());
@@ -984,6 +1723,7 @@ std::string NoteSession::serialize() const
         {
             const int32_t q = (int32_t) std::lround (f.midi[k] * 256.0f);
             w.svar ((int64_t) q - prevQ[k]); prevQ[k] = q;
+            w.u8 (encodeAmp (f.amp[k]));
         }
     }
     w.var (nextId_);
@@ -992,8 +1732,10 @@ std::string NoteSession::serialize() const
     {
         w.var (nt.id); w.var ((uint64_t) nt.voice);
         w.f64 (nt.start); w.f64 (nt.end);
-        w.f32 (nt.originalCentre); w.f32 (nt.editedPitch); w.f32 (nt.flatten);
+        w.f32 (nt.originalCentre); w.f32 (nt.editedPitch); w.f32 (nt.modScale); w.f32 (nt.driftScale);
         w.u8 ((uint8_t) nt.state);
+        w.f64 (nt.stableStart); w.f64 (nt.stableEnd);
+        w.f32 (nt.vibratoDepthCents); w.f32 (nt.vibratoRateHz); w.f32 (nt.peakAmp);
         // map curve points back to (frame, slot)
         std::vector<uint64_t> refs;
         if (! nt.curve.empty())
@@ -1006,7 +1748,7 @@ std::string NoteSession::serialize() const
                 size_t k = idx;
                 for (; k < frames_.size() && frames_[k].time == p.time && slot < 0; ++k)
                     for (int sl = 0; sl < frames_[k].count; ++sl)
-                        if (frames_[k].midi[sl] == p.midi) { slot = sl; break; }
+                        if (frames_[k].midi[sl] == p.midi && frames_[k].amp[sl] == p.amp) { slot = sl; break; }
                 if (slot < 0) { refs.clear(); break; } // invariant broken: drop the curve rather than corrupt
                 --k;
                 refs.push_back (((uint64_t) (k - prev) << 3) | (uint64_t) slot);
@@ -1015,6 +1757,42 @@ std::string NoteSession::serialize() const
         }
         w.var (refs.size());
         for (uint64_t r : refs) w.var (r);
+        w.var (nt.drift.size());
+        if (! nt.drift.empty())
+        {
+            w.f64 (nt.drift.front().time);
+            int32_t pq = 0;
+            for (const PitchPoint& d : nt.drift)
+            {
+                const int32_t q = (int32_t) std::lround (d.midi * 256.0f);
+                w.svar ((int64_t) q - pq); pq = q;
+            }
+        }
+    }
+    // waveform runs of consecutive captured bins
+    {
+        struct Run { int64_t k0; size_t off, n; };
+        std::vector<Run> runs;
+        std::vector<uint8_t> bytes;
+        bytes.reserve (waveValid_ * 2);
+        for (const auto& [ci, c] : wave_)
+            for (int i = 0; i < kChunk; ++i)
+            {
+                const int8_t mn = c.v[(size_t) (2 * i)], mx = c.v[(size_t) (2 * i + 1)];
+                if (mn > mx) continue;
+                const int64_t k = ci * kChunk + i;
+                if (runs.empty() || runs.back().k0 + (int64_t) runs.back().n != k) runs.push_back ({ k, bytes.size(), 0 });
+                bytes.push_back ((uint8_t) mn); bytes.push_back ((uint8_t) mx);
+                ++runs.back().n;
+            }
+        w.var (runs.size());
+        int64_t prevEnd = 0;
+        for (const Run& r : runs)
+        {
+            w.svar (r.k0 - prevEnd); w.var (r.n);
+            w.s.append ((const char*) bytes.data() + r.off, 2 * r.n);
+            prevEnd = r.k0 + (int64_t) r.n;
+        }
     }
     w.u8 (0); w.f64 (0.0); w.f64 (0.0);
     return std::move (w.s);
@@ -1024,7 +1802,9 @@ bool NoteSession::deserialize (const std::string& data)
 {
     Reader r { (const unsigned char*) data.data(), (const unsigned char*) data.data() + data.size() };
     for (char c : kMagic) if (r.u8() != (uint8_t) c) return false;
-    if (r.u8() != kVersion || ! r.ok) return false;
+    const uint8_t ver = r.u8();
+    if ((ver != 1 && ver != 2) || ! r.ok) return false;
+    const bool v2 = ver == 2;
     const uint64_t nF = r.var();
     if (! r.ok || nF > data.size()) return false;
     std::vector<CaptureFrame> fr ((size_t) nF);
@@ -1040,6 +1820,12 @@ bool NoteSession::deserialize (const std::string& data)
         {
             prevQ[k] = (int32_t) (prevQ[k] + r.svar());
             f.midi[k] = (float) prevQ[k] / 256.0f;
+            if (v2)
+            {
+                const uint8_t ac = r.u8();
+                if (ac > 127) return false;
+                f.amp[k] = decodeFast (ac);
+            }
         }
         if (! r.ok) return false;
     }
@@ -1054,10 +1840,17 @@ bool NoteSession::deserialize (const std::string& data)
         if (id == 0 || id >= nextId || voice > 1024) return false;
         nt.id = (uint32_t) id; nt.voice = (int) voice;
         nt.start = r.f64(); nt.end = r.f64();
-        nt.originalCentre = r.f32(); nt.editedPitch = r.f32(); nt.flatten = r.f32();
+        nt.originalCentre = r.f32(); nt.editedPitch = r.f32();
+        if (v2) { nt.modScale = r.f32(); nt.driftScale = r.f32(); }
+        else nt.modScale = nt.driftScale = 1.0f - std::clamp (r.f32(), 0.0f, 1.0f);
         const uint8_t st = r.u8();
         if (st > 2) return false;
         nt.state = (NoteState) st;
+        if (v2)
+        {
+            nt.stableStart = r.f64(); nt.stableEnd = r.f64();
+            nt.vibratoDepthCents = r.f32(); nt.vibratoRateHz = r.f32(); nt.peakAmp = r.f32();
+        }
         const uint64_t np = r.var();
         if (! r.ok || np > fr.size()) return false;
         nt.curve.reserve ((size_t) np);
@@ -1068,9 +1861,59 @@ bool NoteSession::deserialize (const std::string& data)
             idx += v >> 3;
             const int slot = (int) (v & 7);
             if (! r.ok || idx >= fr.size() || slot >= fr[(size_t) idx].count) return false;
-            nt.curve.push_back ({ fr[(size_t) idx].time, fr[(size_t) idx].midi[slot] });
+            nt.curve.push_back ({ fr[(size_t) idx].time, fr[(size_t) idx].midi[slot], fr[(size_t) idx].amp[slot] });
         }
-        if (! std::isfinite (nt.start) || ! std::isfinite (nt.end) || ! std::isfinite (nt.editedPitch)) return false;
+        if (v2)
+        {
+            const uint64_t nd = r.var();
+            if (! r.ok || nd > data.size()) return false;
+            if (nd > 0)
+            {
+                const double t0 = r.f64();
+                if (! std::isfinite (t0)) return false;
+                nt.drift.reserve ((size_t) nd);
+                int32_t pq = 0;
+                for (uint64_t k = 0; k < nd; ++k)
+                {
+                    pq = (int32_t) (pq + r.svar());
+                    const double g = t0 + (double) k * kDriftStep;
+                    nt.drift.push_back ({ g, (float) pq / 256.0f, curveAmpAt (nt.curve, g) });
+                }
+            }
+        }
+        if (! r.ok) return false;
+        for (float x : { nt.originalCentre, nt.editedPitch, nt.modScale, nt.driftScale, nt.vibratoDepthCents, nt.vibratoRateHz, nt.peakAmp })
+            if (! std::isfinite (x)) return false;
+        if (! std::isfinite (nt.start) || ! std::isfinite (nt.end) || ! std::isfinite (nt.stableStart) || ! std::isfinite (nt.stableEnd)) return false;
+        nt.modScale = std::clamp (nt.modScale, 0.0f, 2.0f); nt.driftScale = std::clamp (nt.driftScale, 0.0f, 2.0f);
+        if (! v2)
+        {
+            analyseNoteImpl (nt, cfg_);
+            if (nt.state == NoteState::Auto) nt.editedPitch = nt.originalCentre;
+        }
+    }
+    struct Run { int64_t k0; size_t off, n; };
+    std::vector<Run> runs;
+    if (v2)
+    {
+        const uint64_t nr = r.var();
+        if (! r.ok || nr > data.size()) return false;
+        int64_t prevEnd = 0;
+        for (uint64_t k = 0; k < nr; ++k)
+        {
+            const int64_t k0 = prevEnd + r.svar();
+            const uint64_t len = r.var();
+            if (! r.ok || len == 0 || len > (uint64_t) (r.e - r.p) / 2 || (k > 0 && k0 <= prevEnd - 1)) return false;
+            const size_t off = (size_t) (r.p - (const unsigned char*) data.data());
+            for (uint64_t q = 0; q < len; ++q)
+            {
+                const int8_t mn = (int8_t) r.p[2 * q], mx = (int8_t) r.p[2 * q + 1];
+                if (mn > mx || mn == -128) return false;
+            }
+            r.p += 2 * len;
+            runs.push_back ({ k0, off, (size_t) len });
+            prevEnd = k0 + (int64_t) len;
+        }
     }
     const uint8_t dirty = r.u8();
     const double d0 = r.f64(), d1 = r.f64();
@@ -1086,6 +1929,8 @@ bool NoteSession::deserialize (const std::string& data)
     nextId_ = (uint32_t) nextId;
     dirty_ = dirty != 0; dirty0_ = d0; dirty1_ = d1;
     takeOpen_ = false;
+    wave_.clear(); waveValid_ = 0; waveTakeOpen_ = false;
+    for (const Run& rn : runs) writeWave (rn.k0, rn.k0 + (int64_t) rn.n - 1, (const int8_t*) data.data() + rn.off);
     sortNotes();
     touch();
     return true;
@@ -1112,7 +1957,15 @@ std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
     {
         const Note& nt = notes_[i];
         OverrideEntry e;
-        e.centre = nt.originalCentre; e.edited = nt.editedPitch; e.keep = 1.0f - nt.flatten; e.state = nt.state;
+        e.centre = nt.originalCentre; e.edited = nt.editedPitch; e.state = nt.state;
+        e.modScale = nt.modScale; e.driftScale = nt.driftScale;
+        if (nt.state == NoteState::Manual && ! nt.drift.empty())
+        {
+            e.driftOff = (uint32_t) t->driftPool.size();
+            e.driftCount = (uint32_t) nt.drift.size();
+            e.driftT0 = nt.drift.front().time;
+            for (const PitchPoint& d : nt.drift) t->driftPool.push_back (d.midi);
+        }
         dev.clear();
         for (const PitchPoint& p : nt.curve) dev.push_back (std::fabs (p.midi - nt.originalCentre));
         float d95 = 0.0f;

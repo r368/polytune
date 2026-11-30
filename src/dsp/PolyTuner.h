@@ -261,9 +261,13 @@ private:
         trackVoices (p, nDet, maxV);
         if (p.hooks != nullptr)
         {
-            float dm[kMaxVoices];
-            for (int d = 0; d < nDet; ++d) dm[d] = hzToMidi (det_[(size_t) d].f0, p.referenceA4);
-            p.hooks->onDetected (frameTime_, dm, nDet);
+            float dm[kMaxVoices], da[kMaxVoices];
+            for (int d = 0; d < nDet; ++d)
+            {
+                dm[d] = hzToMidi (det_[(size_t) d].f0, p.referenceA4);
+                da[d] = voiceRms (det_[(size_t) d]);
+            }
+            p.hooks->onDetected (frameTime_, dm, da, nDet);
         }
 #ifdef POLYTUNE_DEBUG
         POLYTUNE_DEBUG ((*this), nDet);
@@ -568,6 +572,21 @@ private:
             ++nDet;
         }
         return nDet;
+    }
+
+    // Time-domain RMS of one detected voice from the partials assigned to it (detHits_).
+    // A sinusoid of amplitude A gives an FFT peak |X| = A * N/2 * cg (Hann coherent gain
+    // cg = 0.5); Peak::amp is |X| * 2 / (N * cg) = A, corrected for scalloping, so a voice's
+    // RMS is sqrt (sum A_k^2 / 2). One full-scale sine reads 0.707. Allocation-free.
+    float voiceRms (const Detection& D) const noexcept
+    {
+        double s = 0.0;
+        for (int h = 0; h < D.hitCount; ++h)
+        {
+            const float a = peaks_[(size_t) detHits_[(size_t) (D.hitStart + h)]].amp;
+            s += (double) a * (double) a;
+        }
+        return (float) std::sqrt (0.5 * s);
     }
 
     // ~30 cents, but never more than 8 % of the harmonic spacing (high partials of other voices)

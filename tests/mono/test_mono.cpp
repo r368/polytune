@@ -437,11 +437,17 @@ static void perf()
 struct RecordingHooks : PitchHooks
 {
     static constexpr int kMax = 20000;
-    double times[kMax]; float midi[kMax]; int counts[kMax]; int num = 0;
+    double times[kMax]; float midi[kMax]; float amps[kMax]; int counts[kMax]; int num = 0;
     double ovStart = 1e9, ovEnd = -1e9; float ovTarget = 60.0f;
-    void onDetected (double time, const float* m, int count) override
+    void onDetected (double time, const float* m, const float* a, int count) override
     {
-        if (num < kMax) { times[num] = time; counts[num] = count; midi[num] = count > 0 ? m[0] : NAN; ++num; }
+        if (num < kMax)
+        {
+            times[num] = time; counts[num] = count;
+            midi[num] = count > 0 ? m[0] : NAN;
+            amps[num] = (count > 0 && a != nullptr) ? a[0] : NAN;
+            ++num;
+        }
     }
     bool overrideTarget (double time, float det, float& tgt) const override
     {
@@ -565,6 +571,76 @@ static void test6()
     check (std::abs (up - (1.0 + L)) < 0.015 && std::abs (down - (2.0 + L)) < 0.015, "override edges within 15 ms of the expected output time");
 }
 
+// ------------------------------------------------------------------ test 7: onDetected amplitudes
+// Sine stepping from -6 dBFS to -18 dBFS at t = 1 s (host time == input time): the reported
+// amplitude must be the window RMS (0.354 / 0.0887), steady within each level, 12 dB apart,
+// and the step must appear at the right time stamp. Also a full-scale sine must read ~0.707.
+static void test7()
+{
+    std::printf ("\n=== Test 7: onDetected amplitudes (level step -6 -> -18 dBFS) ===\n");
+    for (double fs : { 44100.0, 48000.0, 96000.0 })
+        for (double midiNote : { 31.0, 45.0, 57.3, 76.0 })
+        {
+            const double f = 440.0 * std::pow (2.0, (midiNote - 69.0) / 12.0);
+            const double a1 = std::pow (10.0, -6.0 / 20.0), a2 = std::pow (10.0, -18.0 / 20.0);
+            std::vector<float> x ((size_t) (2.0 * fs));
+            for (size_t i = 0; i < x.size(); ++i)
+            {
+                const double t = (double) i / fs;
+                x[i] = (float) ((t < 1.0 ? a1 : a2) * std::sin (2.0 * kPi * f * t));
+            }
+            auto h = std::make_unique<RecordingHooks>();
+            TunerParams p; p.retuneMs = 0; p.hooks = h.get();
+            runHost (fs, x, p, 128, 0.0);
+            // steady segments, well away from the step and the start (window <= ~60 ms)
+            double s1 = 0, q1 = 0, s2 = 0, q2 = 0, jump = 0; int c1 = 0, c2 = 0; bool nullOk = true;
+            float prev = NAN; double tStep = NAN; int misplaced = 0;
+            // the Hann-weighted mean square is halfway between the two levels when the window is centred on the step
+            const double midMs = 0.25 * (a1 * a1 + a2 * a2);
+            MonoTuner probe; probe.prepare (fs, 512);
+            const double hopSec = probe.hopSize() / fs;
+            for (int i = 0; i < h->num; ++i)
+            {
+                if (h->counts[i] == 0) continue;
+                if (! std::isfinite (h->amps[i]) || h->amps[i] <= 0.0f) { nullOk = false; continue; }
+                const double t = h->times[i], db = 20.0 * std::log10 ((double) h->amps[i]);
+                const bool low = (double) h->amps[i] * h->amps[i] < midMs;
+                if (std::isnan (tStep) && t > 0.5 && low) tStep = t;
+                if ((t < 1.0 - 0.001 && low) || (t > 1.0 + hopSec + 0.001 && ! low)) ++misplaced;
+                if (t > 0.15 && t < 0.9)  { s1 += db; q1 += db * db; ++c1; if (std::isfinite (prev)) jump = std::max (jump, std::abs (db - 20.0 * std::log10 ((double) prev))); }
+                if (t > 1.1 && t < 1.85) { s2 += db; q2 += db * db; ++c2; if (std::isfinite (prev)) jump = std::max (jump, std::abs (db - 20.0 * std::log10 ((double) prev))); }
+                prev = (t > 0.15 && t < 0.9) || (t > 1.1 && t < 1.85) ? h->amps[i] : NAN;
+            }
+            if (c1 < 10 || c2 < 10) { check (false, "enough voiced frames at both levels"); continue; }
+            const double m1 = s1 / c1, m2 = s2 / c2;
+            const double sd = std::sqrt (std::max (q1 / c1 - m1 * m1, 0.0) + std::max (q2 / c2 - m2 * m2, 0.0));
+            std::printf ("  fs=%6.0f MIDI %4.1f (%6.1f Hz): -6 dBFS reads %.4f (%.2f dB, expect %.2f), -18 dBFS reads %.4f, drop %.3f dB, sd %.3f dB, max hop jump %.3f dB, first low frame %+.2f ms after the step\n",
+                         fs, midiNote, f, std::pow (10.0, m1 / 20.0), m1, 20.0 * std::log10 (a1 / std::sqrt (2.0)), std::pow (10.0, m2 / 20.0),
+                         m1 - m2, sd, jump, 1000.0 * (tStep - 1.0));
+            check (nullOk, "voiced frames carry a finite positive amplitude");
+            check (std::abs (m1 - 20.0 * std::log10 (a1 / std::sqrt (2.0))) < 0.25, "-6 dBFS sine reads its RMS (0.354) within 0.25 dB");
+            check (std::abs ((m1 - m2) - 12.0) < 0.25, "level step reads a 12 dB drop (within 0.25 dB)");
+            check (sd < 0.05 && jump < 0.1, "amplitude steady on a steady tone (sd < 0.05 dB, hop-to-hop < 0.1 dB)");
+            check (misplaced == 0 && tStep >= 1.0 - 0.001, "amplitude step consistent with the time stamps (every voiced frame on the correct side, 1-hop margin)");
+        }
+    // full-scale sine reads its RMS
+    {
+        const double fs = 48000.0;
+        std::vector<float> x ((size_t) fs);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = (float) std::sin (2.0 * kPi * 220.0 * (double) i / fs);
+        auto h = std::make_unique<RecordingHooks>();
+        TunerParams p; p.hooks = h.get();
+        runHost (fs, x, p, 512, 0.0);
+        double s = 0; int c = 0;
+        for (int i = 0; i < h->num; ++i) if (h->counts[i] > 0 && h->times[i] > 0.1 && h->times[i] < 0.9) { s += h->amps[i]; ++c; }
+        std::printf ("  full-scale 220 Hz sine: mean amplitude %.4f over %d frames (expect 0.7071)\n", c ? s / c : 0.0, c);
+        check (c > 100 && std::abs (s / c - 0.70711) < 0.01, "full-scale sine reads ~0.707");
+        int nullCount = 0, unvoiced = 0;
+        for (int i = 0; i < h->num; ++i) if (h->counts[i] == 0) { ++unvoiced; if (std::isnan (h->amps[i])) ++nullCount; }
+        check (unvoiced == nullCount, "unvoiced frames: count 0 (amplitudes ignored)");
+    }
+}
+
 int main (int argc, char** argv)
 {
     std::string only = argc > 1 ? argv[1] : "";
@@ -574,6 +650,7 @@ int main (int argc, char** argv)
     if (only.empty() || only == "4") test4();
     if (only.empty() || only == "5") test5();
     if (only.empty() || only == "6") test6();
+    if (only.empty() || only == "7") test7();
     if (only.empty() || only == "perf") perf();
     std::printf ("\n%s (%d failure%s)\n", g_failures ? "SOME TESTS FAILED" : "ALL TESTS PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;

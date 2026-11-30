@@ -52,11 +52,14 @@
 //     - preserveFormants = false: grains are resampled by g = r * 2^(formantShift/12), i.e.
 //       formants move with the pitch (classic resampling "chipmunk" shifter).
 //
-//  Manual editor (TunerParams::hooks): every hop calls hooks->onDetected(time, &midi, 1) for
-//  voiced frames (count 0 for unvoiced), and hooks->overrideTarget() may replace the
+//  Manual editor (TunerParams::hooks): every hop calls hooks->onDetected(time, &midi, &amp, 1)
+//  for voiced frames (count 0 and amplitudes nullptr for unvoiced), and hooks->overrideTarget() may replace the
 //  auto target; overridden targets bypass hysteresis/amount/humanize and are smoothed with
 //  manualRetuneMs. time = blockStartTime + (analysis window centre - first sample of this
 //  process() call) / fs, so it may be negative; it is exact for any block size.
+//  amp = RMS of the raw full-rate input over the analysis window centred on that time: a
+//  Hann-weighted mean square over a whole number of detected periods (as many as fit in the
+//  refinement span Wr + P), so a steady tone reads a ripple-free level (full-scale sine ~0.707).
 //
 //  Latency: constant 22 ms (latencySamples() = round(0.022 * fs)).
 //  Real-time safety: all memory is allocated in prepare(); process() does no allocation, no
@@ -458,7 +461,15 @@ private:
         lastShift = shift;
 
         if (p.hooks != nullptr)
-            p.hooks->onDetected (hostTime, &detMidi, voiced ? 1 : 0);
+        {
+            if (voiced)
+            {
+                const float amp = windowRms (centre, (double) lastWr + period, period);
+                p.hooks->onDetected (hostTime, &detMidi, &amp, 1);
+            }
+            else
+                p.hooks->onDetected (hostTime, &detMidi, nullptr, 0);
+        }
 
         // time stamp for grain lookup (kept monotonic)
         double tc = centre;
@@ -482,6 +493,29 @@ private:
             detAtomic.store (std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
             tgtAtomic.store (std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
         }
+    }
+
+    // RMS of the raw input around input position c: Hann-weighted mean square over a whole
+    // number of periods P (as many as fit into span, at least one). With an integer number of
+    // periods the Hann weighting cancels the 2f ripple of x^2, so a steady tone reads steadily.
+    // The window [c - L/2, c + L/2] never extends past the newest sample when span <= 2 (n - c).
+    float windowRms (double c, double span, double P) const
+    {
+        const double Pc = std::clamp (P, 2.0, maxPeriod);
+        const double m  = std::max (1.0, std::floor (span / Pc + 1.0e-6));
+        const double L  = std::max (4.0, m * Pc);
+        const int64_t j0 = (int64_t) std::ceil (c - 0.5 * L);
+        const int64_t j1 = std::min<int64_t> (n, (int64_t) std::floor (c + 0.5 * L));
+        const int64_t mask = inSize - 1;
+        const double k = 2.0 * 3.14159265358979323846 / L;
+        double sw = 0.0, swx = 0.0;
+        for (int64_t j = j0; j <= j1; ++j)
+        {
+            const double w = 0.5 + 0.5 * std::cos (k * ((double) j - c));
+            const double x = inBuf[(size_t) (j & mask)];
+            sw += w; swx += w * x * x;
+        }
+        return sw > 0.0 ? (float) std::sqrt (swx / sw) : 0.0f;
     }
 
     Frame lookupFrame (double t) const
