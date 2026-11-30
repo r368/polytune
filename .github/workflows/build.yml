@@ -38,18 +38,41 @@ jobs:
           cmake --build build-tests --config Release --parallel
           ctest --test-dir build-tests -C Release --output-on-failure
 
+      - name: Validate plugin like a DAW would (pluginval)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+            unzip -q pv.zip
+            PV=./pluginval.app/Contents/MacOS/pluginval
+            codesign --force --deep --sign - build/PolyTune_artefacts/Release/VST3/PolyTune.vst3
+            codesign --force --deep --sign - build/PolyTune_artefacts/Release/AU/PolyTune.component
+            codesign --force --deep --sign - build/PolyTune_artefacts/Release/Standalone/PolyTune.app
+          else
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+            unzip -q pv.zip
+            PV=./pluginval.exe
+          fi
+          "$PV" --strictness-level 5 --validate-in-process --timeout-ms 600000 --output-dir pluginval-logs \
+                --validate build/PolyTune_artefacts/Release/VST3/PolyTune.vst3
+
       - name: Package
         shell: bash
         run: |
           mkdir -p dist
-          cp -R build/PolyTune_artefacts/Release/VST3/PolyTune.vst3 dist/
           if [ "${{ runner.os }}" = "macOS" ]; then
-            cp -R build/PolyTune_artefacts/Release/AU/PolyTune.component dist/
-            cp -R build/PolyTune_artefacts/Release/Standalone/PolyTune.app dist/
+            # ditto keeps bundle permissions and signatures intact (a plain artifact upload does not).
+            ditto build/PolyTune_artefacts/Release/VST3/PolyTune.vst3 dist/PolyTune.vst3
+            ditto build/PolyTune_artefacts/Release/AU/PolyTune.component dist/PolyTune.component
+            ditto build/PolyTune_artefacts/Release/Standalone/PolyTune.app dist/PolyTune.app
+            cp README.md dist/
+            (cd dist && ditto -c -k --sequesterRsrc . ../PolyTune-macOS.zip)
+            rm -rf dist && mkdir dist && mv PolyTune-macOS.zip dist/
           else
+            cp -R build/PolyTune_artefacts/Release/VST3/PolyTune.vst3 dist/
             cp build/PolyTune_artefacts/Release/Standalone/PolyTune.exe dist/
+            cp README.md dist/
           fi
-          cp README.md dist/
 
       - uses: actions/upload-artifact@v4
         with:
