@@ -24,7 +24,7 @@ namespace
 PianoRoll::PianoRoll (PolyTuneProcessor& p) : proc (p)
 {
     setWantsKeyboardFocus (true);
-    startTimerHz (30);
+    startTimerHz (60);
 }
 
 float PianoRoll::xForTime (double t) const   { return keysW + (float) ((t - viewStart) * pxPerSec); }
@@ -168,6 +168,16 @@ void PianoRoll::centerSelection()
     editSelection ([this] (auto& s, const Note& n) { s.setEditedPitch (n.id, snapPitch (n.originalCentre)); });
 }
 
+void PianoRoll::snapSelectionToScale()
+{
+    const bool was = snapToScale;
+    snapToScale = true;     // always the scale here, whatever the drag-snap setting is
+    editSelection ([this] (auto& s, const Note& n) { s.setEditedPitch (n.id, snapPitch (n.originalCentre)); });
+    snapToScale = was;
+    if (onInfo) onInfo ("Snapped " + juce::String (selection.empty() ? "all notes" : juce::String ((int) selection.size()) + " notes")
+                        + " to the scale. Fine-tune any note with Alt+drag or the PITCH CENTER tool.");
+}
+
 void PianoRoll::setModulationSelection (float scale)
 {
     editSelection ([this, scale] (auto& s, const Note& n)
@@ -257,6 +267,8 @@ void PianoRoll::togglePlayback()
             std::lock_guard<std::mutex> lock (proc.sessionMutex);
             for (const auto& n : proc.noteHooks.session().notes()) end = std::max (end, n.end + 0.5);
         }
+        followSuspended = false;
+        if (followPlayhead) revealTime (cursorTime);
         proc.startPreview (cursorTime, end, false);
         if (! proc.audioStore.hasAudio (cursorTime) && onInfo)
             onInfo ("Nothing stored at the playhead. Audio is kept from CAPTURE passes in this session.");
@@ -295,8 +307,14 @@ void PianoRoll::zoomToFit()
     viewStart = t0 - (double) w * 0.03 / pxPerSec;
     pxPerSemi = juce::jlimit (6.0f, 48.0f, h / juce::jmax (8.0f, hi - lo + 5.0f));
     midiTop = hi + 2.5f + (h / pxPerSemi - (hi - lo + 5.0f)) * 0.5f;
-    followPlayhead = false;
+    followSuspended = true;
     repaint();
+}
+
+void PianoRoll::revealTime (double t)
+{
+    const double span = (double) ((float) getWidth() - keysW) / pxPerSec;
+    if (t < viewStart + span * 0.05 || t > viewStart + span * 0.95) viewStart = t - span * 0.3;
 }
 
 void PianoRoll::timerCallback()
@@ -313,19 +331,34 @@ void PianoRoll::timerCallback()
             changed = true;
         }
     }
-    if (followPlayhead && proc.transportPlaying.load())
+    const bool daw = proc.transportPlaying.load();
+    const double ph = proc.playheadSeconds.load();
+    const double pv = proc.previewPos.load();
+
+    // The DAW stopped, or its cursor was moved while stopped: PolyTune's playhead snaps to it and
+    // the view is pulled there.
+    if (! daw && (wasDawPlaying || std::abs (ph - lastHostPos) > 1.0e-3))
     {
-        const double ph = proc.playheadSeconds.load();
-        const double span = (double) ((float) getWidth() - keysW) / pxPerSec;
-        if (ph < viewStart || ph > viewStart + span * 0.85) viewStart = ph - span * 0.1;
+        cursorTime = juce::jmax (0.0, ph);
+        if (followPlayhead) revealTime (cursorTime);
         changed = true;
     }
-    const double pv = proc.previewPos.load();
-    if (pv >= 0.0 && ! proc.isPreviewLooping() && followPlayhead)
+    if (daw && ! wasDawPlaying) followSuspended = false;     // a new playback re-engages FOLLOW
+    lastHostPos = ph;
+    wasDawPlaying = daw;
+
+    // Real-time follow: what is playing (the DAW, or PolyTune's own PLAY) stays in view. The line
+    // moves to 30% of the width, then the view scrolls continuously under it.
+    const bool ownPlay = pv >= 0.0 && ! proc.isPreviewLooping();
+    if (followPlayhead && ! followSuspended && (daw || ownPlay))
     {
+        const double pos = daw ? ph : pv;
         const double span = (double) ((float) getWidth() - keysW) / pxPerSec;
-        if (pv < viewStart || pv > viewStart + span * 0.85) viewStart = pv - span * 0.1;
+        if (pos < viewStart || pos > viewStart + span) viewStart = pos - span * 0.3;    // jumped: pull the view there
+        else if (pos > viewStart + span * 0.3) viewStart = pos - span * 0.3;            // scroll along smoothly
+        changed = true;
     }
+    if (daw) changed = true;
     if (changed || proc.noteHooks.captureArmed.load() || pv >= 0.0 || wasPreviewing) repaint();
     wasPreviewing = pv >= 0.0;
 }
@@ -691,7 +724,19 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     if (e.position.y < rulerH)
     {
         // Ruler: place the editor's playhead; if it is playing, carry on from the new spot.
-        cursorTime = juce::jmax (0.0, timeForX (e.position.x));
+        // Snaps to a note's start or end within 8 px (hold Alt for no snapping).
+        double t = juce::jmax (0.0, timeForX (e.position.x));
+        if (! e.mods.isAltDown())
+        {
+            std::lock_guard<std::mutex> lock (proc.sessionMutex);
+            double best = 8.0 / pxPerSec;
+            const double raw = t;
+            for (const auto& n : proc.noteHooks.session().notes())
+                for (double edge : { n.start, n.end })
+                    if (std::abs (edge - raw) < best) { best = std::abs (edge - raw); t = edge; }
+        }
+        cursorTime = t;
+        followSuspended = false;
         if (isPlaying()) { proc.stopPreview(); togglePlayback(); }
         repaint();
         return;
@@ -758,7 +803,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
     {
         viewStart = panStartTime - (double) (e.position.x - dragStart.x) / pxPerSec;
         midiTop = panStartMidi + (e.position.y - dragStart.y) / pxPerSemi;
-        followPlayhead = false;
+        followSuspended = true;   // hand scrolling pauses FOLLOW until the next play / ruler click
         repaint();
         return;
     }
@@ -849,7 +894,7 @@ void PianoRoll::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWhee
     {
         const float d = std::abs (w.deltaX) > 0.0f ? w.deltaX : w.deltaY;
         viewStart -= (double) d * 300.0 / pxPerSec;
-        followPlayhead = false;
+        followSuspended = true;
     }
     else
         midiTop += w.deltaY * 12.0f;
@@ -866,6 +911,7 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
     if (k.getModifiers().isCommandDown() && (c == 'a' || c == 'A')) { selectAll(); return true; }
     if (c == 'b' || c == 'B') { toggleBypassSelection(); return true; }
     if (c == 'c' || c == 'C') { centerSelection(); return true; }
+    if (c == 's' || c == 'S') { snapSelectionToScale(); return true; }
     if (c == 'm' || c == 'M') { mergeSelection(); return true; }
     if (c == '1') { tool = Tool::Main; return true; }
     if (c == '2') { tool = Tool::Center; return true; }
@@ -933,7 +979,7 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     };
     for (auto* b : { &captureBtn, &editsBtn, &snapBtn, &followBtn, &waveBtn }) style (*b, true);
     for (auto* b : { &toolMain, &toolCenter, &toolMod, &toolDrift, &toolSplit }) { style (*b, true); b->setRadioGroupId (77); }
-    for (auto* b : { &fitBtn, &centerBtn, &bypassBtn, &resetBtn, &mergeBtn, &clearBtn }) style (*b, false);
+    for (auto* b : { &fitBtn, &centerBtn, &selectAllBtn, &bypassBtn, &resetBtn, &mergeBtn, &clearBtn }) style (*b, false);
     style (playBtn, false);
     style (auditionBtn, true);
     auditionBtn.setToggleState (true, juce::dontSendNotification);
@@ -957,7 +1003,8 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     snapBtn.setToggleState (true, juce::dontSendNotification);
     snapBtn.onClick = [this] { roll.snapToScale = snapBtn.getToggleState(); };
     followBtn.setToggleState (true, juce::dontSendNotification);
-    followBtn.onClick = [this] { roll.followPlayhead = followBtn.getToggleState(); };
+    followBtn.setTooltip ("Keep the playhead in view and scroll with it while playing (scrolling by hand pauses it until the next play)");
+    followBtn.onClick = [this] { roll.followPlayhead = followBtn.getToggleState(); roll.resumeFollow(); };
     waveBtn.setToggleState (true, juce::dontSendNotification);
     waveBtn.onClick = [this] { roll.showWaveform = waveBtn.getToggleState(); roll.repaint(); };
 
@@ -969,7 +1016,11 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     toolSplit.onClick  = [this] { selectTool (PianoRoll::Tool::Split); };
 
     fitBtn.onClick    = [this] { roll.zoomToFit(); };
-    centerBtn.onClick = [this] { roll.centerSelection(); };
+    centerBtn.onClick = [this] { roll.snapSelectionToScale(); };
+    centerBtn.setTooltip ("Snap the selected notes (or all notes if none are selected) onto the key/scale. Vibrato and drift are kept. Fine-tune afterwards with Alt+drag or the PITCH CENTER tool. Shortcut: S");
+    selectAllBtn.onClick = [this] { roll.selectAll(); };
+    selectAllBtn.setTooltip ("Select every note (Ctrl/Cmd+A). Drag on empty space to select a section.");
+    snapBtn.setTooltip ("When dragging notes: on = they land on scale notes, off = on any semitone. Hold Alt for free, fine moves.");
     bypassBtn.onClick = [this] { roll.toggleBypassSelection(); };
     resetBtn.onClick  = [this] { roll.resetSelection(); };
     mergeBtn.onClick  = [this] { roll.mergeSelection(); };
@@ -1106,6 +1157,7 @@ void NoteEditorPanel::resized()
     put (row1, followBtn, 68);
     put (row1, fitBtn, 44);
 
+    put (row2, selectAllBtn, 92);
     put (row2, centerBtn, 112);
     put (row2, bypassBtn, 72);
     put (row2, mergeBtn, 66);

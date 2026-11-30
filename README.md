@@ -15,13 +15,14 @@ Click **NOTE EDITOR** at the top right.
 2. Listen inside PolyTune (with your DAW stopped). PolyTune keeps the audio it heard while capturing, so:
    - **Click a note** to hear it. Keep the mouse held and it loops, so you hear the note change live while you drag it up or down, or change its vibrato or drift. **HEAR NOTES** turns this on or off.
    - **Click the time ruler** to place PolyTune's own playhead (the triangle), then press **PLAY** or the space bar to play from there with all your edits and the auto-tune. Click the ruler again while playing to jump.
+   - The playhead follows Ableton: move Ableton's cursor while stopped and PolyTune's playhead snaps there and the view jumps to it. While anything plays, the view scrolls along in real time (FOLLOW). Scrolling by hand pauses following until the next play or ruler click. Ruler clicks snap to note starts and ends (hold Alt to place it freely).
    - The audio is kept for this session only, not saved in the project. After reopening a project, capture the section again to hear it here.
 3. Edit the notes. The auto-tune keeps running on everything you **don't** touch, and the notes you edit override it:
-   - **Drag a note up or down** to move it. It snaps to the scale (SNAP TO SCALE), or hold **Alt** for fine, unsnapped moves. You can move a note out of the key on purpose.
+   - **Drag a note up or down** to move it. It lands on scale notes (DRAG: SCALE on) or on any semitone (off), or hold **Alt** for fine, unsnapped moves. You can move a note out of the key on purpose.
    - **Up/Down arrows** move a semitone; **Shift+Up/Down** move an octave.
    - **FLATTEN** removes drift and vibrato: 0% keeps the natural movement, 100% makes the note dead straight.
    - **BYPASS (B)** leaves a note exactly as sung, with no auto-tune at all.
-   - **SNAP NOTES (S)** puts each note's centre on the nearest scale note while keeping the natural vibrato.
+   - **SNAP TO SCALE (S)** puts the centre of every selected note on the nearest note of the key/scale, keeping the natural vibrato and drift. Select a section by dragging over empty space (or **SELECT ALL**, or select nothing to do every note), snap it, then fine-tune any note by hand with Alt+drag or the PITCH CENTER tool.
    - **Double-click** a note to split it, and **MERGE (M)** joins selected notes back together.
    - **RESET (Delete)** hands a note back to the auto-tune.
    - With nothing selected, the buttons act on every note.

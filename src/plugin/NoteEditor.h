@@ -28,6 +28,7 @@ public:
     // Actions (used by the toolbar too). With nothing selected they act on every note.
     void transposeSelection (float semis);
     void centerSelection();            // Pitch Center: put each note's flat line exactly on its (scale) note
+    void snapSelectionToScale();       // SNAP TO SCALE button: always to the key/scale, vibrato and drift kept
     void setModulationSelection (float scale);
     void setDriftSelection (float scale);
     void toggleBypassSelection();
@@ -43,6 +44,7 @@ public:
     // so pitch drags are heard live); click the ruler to place the editor's own playhead and
     // play from it with PLAY or the space bar.
     void togglePlayback();
+    void resumeFollow() { followSuspended = false; if (followPlayhead) revealTime (proc.transportPlaying.load() ? proc.playheadSeconds.load() : cursorTime); repaint(); }
     bool isPlaying() const;
     bool audition = true;
     double cursorTime = 0.0;
@@ -94,6 +96,9 @@ private:
     float panStartMidi = 0.0f;
     uint64_t lastRevision = ~uint64_t (0);
     bool wasPreviewing = false;
+    bool followSuspended = false, wasDawPlaying = false;
+    double lastHostPos = -1.0;
+    void revealTime (double t);
     std::vector<std::pair<float, float>> waveScratch;
 };
 
@@ -111,11 +116,11 @@ private:
     PolyTuneProcessor& proc;
     PianoRoll roll;
 
-    juce::TextButton captureBtn { "CAPTURE" }, editsBtn { "EDITS ON" }, snapBtn { "SNAP TO SCALE" },
+    juce::TextButton captureBtn { "CAPTURE" }, editsBtn { "EDITS ON" }, snapBtn { "DRAG: SCALE" },
                      followBtn { "FOLLOW" }, fitBtn { "FIT" }, waveBtn { "WAVEFORM" },
                      toolMain { "MAIN" }, toolCenter { "PITCH CENTER" }, toolMod { "MODULATION" },
                      toolDrift { "DRIFT" }, toolSplit { "SPLIT" },
-                     centerBtn { "CENTER NOTES" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
+                     centerBtn { "SNAP TO SCALE" }, selectAllBtn { "SELECT ALL" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
                      mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" }, correctBtn { "APPLY CORRECTION" },
                      playBtn { "PLAY" }, auditionBtn { "HEAR NOTES" };
     void updatePlayButton();

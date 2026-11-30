@@ -332,6 +332,29 @@ int main()
         check (! pv->isPreviewing() && c.getMagnitude (0, c.getNumSamples()) < 1.0e-4f, "editor playback stops when the DAW plays");
     }
 
+    // SNAP TO SCALE button: every note's centre onto C major, then a fine-tune stays put.
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> ed (pv->createEditor());
+        for (auto* c : ed->getChildren())
+            if (auto* np = dynamic_cast<NoteEditorPanel*> (c))
+                for (auto* cc : np->getChildren())
+                    if (auto* b = dynamic_cast<juce::TextButton*> (cc))
+                        if (b->getButtonText() == "SNAP TO SCALE") b->onClick();
+        std::lock_guard<std::mutex> l (pv->sessionMutex);
+        auto& s = pv->noteHooks.session();
+        int ok = 0;
+        for (auto& n : s.notes())
+        {
+            const int m = (int) std::lround (n.editedPitch);
+            const int pc = ((m % 12) + 12) % 12;
+            const bool inC = pc == 0 || pc == 2 || pc == 4 || pc == 5 || pc == 7 || pc == 9 || pc == 11;
+            if (n.state == polytune::notes::NoteState::Manual && std::abs (n.editedPitch - (float) m) < 1.0e-4f && inC
+                && std::abs (n.editedPitch - n.originalCentre) < 1.0f) ++ok;
+            std::printf ("snap: %.3f -> %.3f\n", n.originalCentre, n.editedPitch);
+        }
+        check (ok == (int) s.notes().size() && ok > 0, "SNAP TO SCALE puts every note on the key's nearest note");
+    }
+
     // ---- Plugin-level control checks: every new control is wired to the engines. ----------
     {
         auto fresh = [&ph] (std::function<void (PolyTuneProcessor&)> setup)

@@ -399,18 +399,20 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     buildParams (params);
 
     // Host timeline for the note editor: hooks are only active while the transport plays.
-    bool playing = false;
+    bool playing = false, timeKnown = false;
     double blockTime = 0.0;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
             playing = pos->getIsPlaying() || pos->getIsRecording();
-            if (auto t = pos->getTimeInSeconds()) blockTime = *t;
-            else if (auto s = pos->getTimeInSamples()) blockTime = (double) *s / currentRate;
+            if (auto t = pos->getTimeInSeconds()) { blockTime = *t; timeKnown = true; }
+            else if (auto s = pos->getTimeInSamples()) { blockTime = (double) *s / currentRate; timeKnown = true; }
             else playing = false;
         }
     transportPlaying.store (playing, std::memory_order_relaxed);
-    if (playing) playheadSeconds.store (blockTime, std::memory_order_relaxed);
+    // The DAW's position, also while stopped (so the editor's playhead can snap to where the
+    // DAW's cursor was put).
+    if (timeKnown) playheadSeconds.store (blockTime, std::memory_order_relaxed);
     params.blockStartTime = blockTime;
     if (playing)
     {
