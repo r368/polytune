@@ -51,6 +51,14 @@ The plugin reports its latency to your DAW, so your tracks stay in time.
 - **Ableton Live:** On a MIDI track, set *MIDI To* to the audio track that has PolyTune on it, then choose PolyTune.
 - **Logic / Studio One / Reaper:** Use the plugin's sidechain MIDI input or route MIDI to the plugin.
 
+## Installing the downloaded build
+
+Download **PolyTune-Windows** or **PolyTune-macOS** from the latest green run under the repo's Actions tab (Artifacts are at the bottom of the run page).
+
+- **Windows:** unzip, then copy the whole `PolyTune.vst3` folder to `C:\Program Files\Common Files\VST3\` and rescan plugins in your DAW. `PolyTune.exe` is a standalone version for quick tests. Windows may show a SmartScreen warning because the app isn't code-signed; choose *More info → Run anyway*.
+- **macOS:** unzip, then copy `PolyTune.vst3` to `~/Library/Audio/Plug-Ins/VST3/` and `PolyTune.component` to `~/Library/Audio/Plug-Ins/Components/`. The build isn't notarized, so clear the download flag once in Terminal:
+  `xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/PolyTune.vst3 ~/Library/Audio/Plug-Ins/Components/PolyTune.component`
+
 ## Building
 
 You need CMake 3.22 or newer and a C++17 compiler (Visual Studio 2022 on Windows, Xcode on macOS). The build downloads JUCE automatically.
