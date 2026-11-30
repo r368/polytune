@@ -8,6 +8,8 @@
 #include <limits>
 #include <numeric>
 
+namespace { constexpr double kPi = 3.14159265358979323846; }
+
 namespace polytune::notes {
 
 namespace {
@@ -279,8 +281,8 @@ NoteModel noteModel (const Analysis& a, size_t i0, size_t i1, const Segmentation
     {
         const double dt = a.t[i] - tm, L = a.L[i];
         S1 += 1; Sd += dt; Sdd += dt * dt; SL += L; SdL += dt * L; SLL += L * L;
-        double zr = std::cos (2.0 * M_PI * kF0 * dt), zi = std::sin (2.0 * M_PI * kF0 * dt);
-        const double dr = std::cos (2.0 * M_PI * kDf * dt), di = std::sin (2.0 * M_PI * kDf * dt);
+        double zr = std::cos (2.0 * kPi * kF0 * dt), zi = std::sin (2.0 * kPi * kF0 * dt);
+        const double dr = std::cos (2.0 * kPi * kDf * dt), di = std::sin (2.0 * kPi * kDf * dt);
         for (int k = 0; k < kRates; ++k)
         {
             double* q = acc[k];
@@ -300,7 +302,7 @@ NoteModel noteModel (const Analysis& a, size_t i0, size_t i1, const Segmentation
         double x[4];
         if (! solve4 (M, r, x)) continue;
         const double res = SLL - (x[0] * r0[0] + x[1] * r0[1] + x[2] * r0[2] + x[3] * r0[3]);
-        if (res < bestRes) { bestRes = res; bw = 2.0 * M_PI * (kF0 + kDf * k); for (int p = 0; p < 4; ++p) bx[p] = x[p]; }
+        if (res < bestRes) { bestRes = res; bw = 2.0 * kPi * (kF0 + kDf * k); for (int p = 0; p < 4; ++p) bx[p] = x[p]; }
     }
     bestRes = std::max (0.0, bestRes);
     if (bestRes >= 1e300 || std::hypot (bx[2], bx[3]) > 1.6) return flatModel();
@@ -439,7 +441,7 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
             const NoteModel u = noteModel (a, segs[k].a, segs[k + 1].b, cfg, true);
             const double amp = std::hypot (u.sa, u.ca);
             const double dur = a.t[segs[k + 1].b - 1] - a.t[segs[k].a];
-            if (u.vib && amp >= 0.25 && amp <= 1.4 && dur * u.w >= 2.0 * M_PI && u.rms <= std::min (0.2, 0.3 * amp))
+            if (u.vib && amp >= 0.25 && amp <= 1.4 && dur * u.w >= 2.0 * kPi && u.rms <= std::min (0.2, 0.3 * amp))
             {
                 segs[k].b = segs[k + 1].b; segs[k].t1 = segs[k + 1].t1;
                 segs.erase (segs.begin() + (long) (k + 1));
@@ -660,8 +662,8 @@ RateFit scanRates (const std::vector<double>& t, const std::vector<double>& y, s
         const double dt = t[i] - tm, v = y[i], d2 = dt * dt;
         P[0] += 1; P[1] += dt; P[2] += d2; P[3] += d2 * dt; P[4] += d2 * d2;
         Y[0] += v; Y[1] += dt * v; Y[2] += d2 * v; Syy += v * v;
-        double zr = std::cos (2.0 * M_PI * f0 * dt), zi = std::sin (2.0 * M_PI * f0 * dt);
-        const double dr = std::cos (2.0 * M_PI * df * dt), di = std::sin (2.0 * M_PI * df * dt);
+        double zr = std::cos (2.0 * kPi * f0 * dt), zi = std::sin (2.0 * kPi * f0 * dt);
+        const double dr = std::cos (2.0 * kPi * df * dt), di = std::sin (2.0 * kPi * df * dt);
         for (int k = 0; k < K; ++k)
         {
             double* q = acc[k];
@@ -747,7 +749,7 @@ Hinge fitHinge (const std::vector<double>& tau, const std::vector<double>& y, co
     Hinge h;
     if (m < 12) return h;
     // prefix sums: 0:1 1:t 2:tt 3:y 4:ty 5:yy 6:s 7:c 8:ts 9:tc 10:ss 11:sc 12:cc 13:ys 14:yc
-    constexpr int Q = 15;
+    static constexpr int Q = 15;
     std::vector<std::array<double, Q>> S (m + 1);
     S[0].fill (0.0);
     for (size_t i = 0; i < m; ++i)
@@ -877,7 +879,7 @@ void analyseNoteImpl (Note& nt, const SegmentationConfig& cfg)
         for (int pass = 0; pass < 2; ++pass)
         {
             const size_t limOn = rampOff ? s1 : n, limOff = rampOn ? s0 : 0;
-            const double wv = 2.0 * M_PI * g.f;
+            const double wv = 2.0 * kPi * g.f;
             // onset
             {
                 tau.clear(); yy.clear(); sn.clear(); cs.clear();
@@ -944,7 +946,7 @@ void analyseNoteImpl (Note& nt, const SegmentationConfig& cfg)
             const Vib v = fitVibrato (t, L, a, b, 3.5, 8.5);
             if (v.ok)
             {
-                const double wv = 2.0 * M_PI * v.f;
+                const double wv = 2.0 * kPi * v.f;
                 for (size_t i = a; i < b; ++i) vib[i] = v.a * std::sin (wv * (t[i] - v.tm)) + v.b * std::cos (wv * (t[i] - v.tm));
                 const double cnt = (double) (b - a);
                 depthSum += v.depth() * cnt; rateSum += v.f * cnt;

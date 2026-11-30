@@ -15,6 +15,8 @@
 #include <thread>
 #include <vector>
 
+namespace { constexpr double kPi = 3.14159265358979323846; }
+
 using namespace polytune::notes;
 
 // ---- allocation tracking on the "audio" thread ------------------------------------------
@@ -41,7 +43,7 @@ using Voice = std::vector<NSpec>;   // time-sorted; next.t0 == cur.t1 means lega
 static float notePitch (const NSpec& n, double t)
 {
     const double u = (t - n.t0) / (n.t1 - n.t0);
-    return n.c + n.depth * (float) std::sin (2.0 * M_PI * n.rate * (t - n.t0) + n.phase) + n.drift * (float) (2.0 * u - 1.0);
+    return n.c + n.depth * (float) std::sin (2.0 * kPi * n.rate * (t - n.t0) + n.phase) + n.drift * (float) (2.0 * u - 1.0);
 }
 
 static bool voicePitch (const Voice& v, double t, double glide, float& out)
@@ -548,7 +550,7 @@ static std::vector<CaptureFrame> scoopNote (const ScoopSpec& q, double hop, unsi
         float p = q.c;
         if (t < k0) { double u = (t - q.t0) / q.scoop; if (q.eased) u = 1 - (1 - u) * (1 - u); p = q.c + q.scoopSt * (float) (1 - u); }
         else if (t >= k1) p = q.c + q.fallSt * (float) ((t - k1) / q.fall);
-        if (q.vibEverywhere || (t >= k0 && t < k1)) p += q.vib * (float) std::sin (2 * M_PI * q.rate * (t - k0) + q.phase);
+        if (q.vibEverywhere || (t >= k0 && t < k1)) p += q.vib * (float) std::sin (2 * kPi * q.rate * (t - k0) + q.phase);
         CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = p + nd (rng);
         f.amp[0] = (float) (0.3 * std::min (1.0, (t - q.t0) / 0.05) * (t > k1 ? 1.0 - 0.7 * (t - k1) / q.fall : 1.0));
         out.push_back (f);
@@ -645,7 +647,7 @@ static void testStableRegion()
     }
 }
 
-static float sagTruth (double t, double t0, double t1) { return 62.0f - 0.3f * (float) std::sin (M_PI * (t - t0) / (t1 - t0)); }
+static float sagTruth (double t, double t0, double t1) { return 62.0f - 0.3f * (float) std::sin (kPi * (t - t0) / (t1 - t0)); }
 
 static void testDriftModulation()
 {
@@ -655,7 +657,7 @@ static void testDriftModulation()
     std::mt19937 rng (4);
     std::normal_distribution<float> nd (0.0f, 0.03f);
     std::vector<CaptureFrame> fr;
-    auto vibT = [&] (double t) { return 0.4f * (float) std::sin (2 * M_PI * 5.5 * (t - t0) + 0.4); };
+    auto vibT = [&] (double t) { return 0.4f * (float) std::sin (2 * kPi * 5.5 * (t - t0) + 0.4); };
     for (double t = t0; t < t1; t += hop)
     {
         CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = sagTruth (t, t0, t1) + vibT (t) + nd (rng); f.amp[0] = 0.2f;
@@ -672,7 +674,7 @@ static void testDriftModulation()
         if (d.time > t0 + 0.1 && d.time < t1 - 0.1) maxErr = std::max (maxErr, 100.0 * std::fabs (d.midi - sagTruth (d.time, t0, t1)));
     bool uniform = ! n.drift.empty();
     for (size_t k = 0; k < n.drift.size(); ++k) uniform = uniform && n.drift[k].time == n.drift[0].time + (double) k * kDriftStep;
-    const float meanSag = 62.0f - 0.3f * 2.0f / (float) M_PI;
+    const float meanSag = 62.0f - 0.3f * 2.0f / (float) kPi;
     std::printf ("  drift: %zu points every %.0f ms, max error vs the true sag (inner part) %.2f c (vibrato is +-40 c); centre %.2f c from the mean of the sag; vibrato %.1f c @ %.2f Hz\n",
                  n.drift.size(), kDriftStep * 1e3, maxErr, 100.0 * (n.originalCentre - meanSag), n.vibratoDepthCents, n.vibratoRateHz);
     CHECK (uniform && n.drift.front().time == n.curve.front().time && n.drift.back().time >= n.curve.back().time - 1e-9, "uniform drift grid");
@@ -756,8 +758,8 @@ static std::vector<float> makeSignal (size_t n, double sr, unsigned seed, float 
     for (size_t i = 0; i < n; ++i)
     {
         const double t = (double) i / sr;
-        const double env = 0.5 + 0.5 * std::sin (2 * M_PI * 0.7 * t);
-        x[i] = gain * (float) (env * (0.6 * std::sin (2 * M_PI * 220 * t) + 0.2 * std::sin (2 * M_PI * 1250 * t))) + gain * nd (rng);
+        const double env = 0.5 + 0.5 * std::sin (2 * kPi * 0.7 * t);
+        x[i] = gain * (float) (env * (0.6 * std::sin (2 * kPi * 220 * t) + 0.2 * std::sin (2 * kPi * 1250 * t))) + gain * nd (rng);
         if ((i / 4410) % 7 == 3) x[i] *= 0.001f;   // quiet stretches
     }
     return x;
@@ -990,7 +992,7 @@ static void testAmplitude()
         h3.captureArmed = false; h3.pump (true);
         const double sr = 44100.0;
         std::vector<float> x ((size_t) (0.8 * sr));
-        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.3f * (float) std::sin (2 * M_PI * 220.0 * (double) i / sr);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = 0.3f * (float) std::sin (2 * kPi * 220.0 * (double) i / sr);
         captureAudio (h3, x, (long) (2.9 * sr), sr, 4);
         const auto& ns = h3.session().notes();
         CHECK (ns.size() == 1 && ns[0].peakAmp == 0.0f, "no amplitudes -> peakAmp 0");
