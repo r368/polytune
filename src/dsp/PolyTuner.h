@@ -937,7 +937,8 @@ private:
         fft_.inverseReal (cepRe_.data(), cepIm_.data(), cep_.data());   // N * cepstrum
         const float fh = fHigh > 0.0f ? fHigh : 400.0f;
         int qc = (int) (0.6f * (float) sr_ / fh);
-        qc = std::clamp (qc, std::max (6, (int) (sr_ * 0.0006)), std::max (8, (int) (sr_ * 0.003)));
+        { const int qLo = (int) (sr_ * 0.0006) > 6 ? (int) (sr_ * 0.0006) : 6, qHi = (int) (sr_ * 0.003) > 8 ? (int) (sr_ * 0.003) : 8;
+          qc = qc < qLo ? qLo : (qc > qHi ? qHi : qc); }
         qc = std::min (qc, H - 1);
         const float invN = 1.0f / (float) N;
         cep_[0] *= invN;

@@ -724,7 +724,11 @@ Vib fitVibrato (const std::vector<double>& t, const std::vector<double>& y, size
     for (double fine : { 0.05, 0.01 })
     {
         if (r.sse >= 1e300) break;
-        const double lo = std::clamp (r.f - 5.0 * fine, fLo, std::max (fLo, fHi - 10.0 * fine));
+        // Plain value arithmetic: MSVC 19.5x miscompiled the std::clamp/std::max-of-temporaries form here.
+        const double hiLim = fHi - 10.0 * fine > fLo ? fHi - 10.0 * fine : fLo;
+        double lo = r.f - 5.0 * fine;
+        if (lo < fLo) lo = fLo;
+        if (lo > hiLim) lo = hiLim;
         const RateFit r2 = scanRates (t, y, i0, i1, v.tm, lo, fine, 11, quad);
         if (r2.sse <= r.sse) r = r2;
     }

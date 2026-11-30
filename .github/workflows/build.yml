@@ -36,18 +36,7 @@ jobs:
         run: |
           cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Release
           cmake --build build-tests --config Release --parallel
-          ctest --test-dir build-tests -C Release --output-on-failure || FAILED=1
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            # Optimised build with symbols, run under the debugger to get a stack trace on a crash.
-            cmake --build build-tests --config RelWithDebInfo --target test_notes
-            CDB="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
-            if [ -x "$CDB" ]; then
-              "$CDB" -g -G -lines -c ".symfix+ ;.reload; r; .frame 0; dv /t /v; ub @rip L40; u @rip L8; kp 4; q" ./build-tests/RelWithDebInfo/test_notes.exe | tail -150 || true
-            else
-              echo "cdb not found"; ls "/c/Program Files (x86)/Windows Kits/10/" || true
-            fi
-          fi
-          [ -z "$FAILED" ]
+          ctest --test-dir build-tests -C Release --output-on-failure
 
       - name: Package
         shell: bash

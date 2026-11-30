@@ -350,7 +350,8 @@ private:
     {
         const float minF = std::isfinite (p.minFreqHz) ? std::clamp (p.minFreqHz, kMinFreqLimit, 1000.0f) : 30.0f;
         const float maxHzLimit = (float) std::min (4000.0, fsd * 0.25);
-        const float maxF = std::isfinite (p.maxFreqHz) ? std::clamp (p.maxFreqHz, std::min (minF * 1.5f, maxHzLimit), maxHzLimit) : 2000.0f;
+        const float maxLo = minF * 1.5f < maxHzLimit ? minF * 1.5f : maxHzLimit;   // value maths (MSVC-safe)
+        const float maxF = std::isfinite (p.maxFreqHz) ? (p.maxFreqHz < maxLo ? maxLo : (p.maxFreqHz > maxHzLimit ? maxHzLimit : p.maxFreqHz)) : 2000.0f;
         const int tauMax = std::min (tauMaxAlloc - 2, (int) std::ceil (fsd / (double) minF));
         const int tauMin = std::max (2, std::min (tauMax - 2, (int) std::floor (fsd / (double) maxF)));
         const int W = std::min (wMaxDec, std::max ((tauMax + 1) / 2, (int) std::ceil (0.012 * fsd)));
