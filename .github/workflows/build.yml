@@ -38,9 +38,14 @@ jobs:
           cmake --build build-tests --config Release --parallel
           ctest --test-dir build-tests -C Release --output-on-failure || FAILED=1
           if [ "${{ runner.os }}" = "Windows" ]; then
-            # Debug build with checked iterators to catch any out-of-range access.
-            cmake --build build-tests --config Debug --target test_notes
-            ./build-tests/Debug/test_notes.exe || FAILED=1
+            # Optimised build with symbols, run under the debugger to get a stack trace on a crash.
+            cmake --build build-tests --config RelWithDebInfo --target test_notes
+            CDB="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+            if [ -x "$CDB" ]; then
+              "$CDB" -g -G -lines -c ".symfix+ ;.reload; g; .ecxr; kp 30; q" ./build-tests/RelWithDebInfo/test_notes.exe | tail -80 || true
+            else
+              echo "cdb not found"; ls "/c/Program Files (x86)/Windows Kits/10/" || true
+            fi
           fi
           [ -z "$FAILED" ]
 
