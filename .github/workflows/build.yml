@@ -36,7 +36,13 @@ jobs:
         run: |
           cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Release
           cmake --build build-tests --config Release --parallel
-          ctest --test-dir build-tests -C Release --output-on-failure
+          ctest --test-dir build-tests -C Release --output-on-failure || FAILED=1
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            # Debug build with checked iterators to catch any out-of-range access.
+            cmake --build build-tests --config Debug --target test_notes
+            ./build-tests/Debug/test_notes.exe || FAILED=1
+          fi
+          [ -z "$FAILED" ]
 
       - name: Package
         shell: bash

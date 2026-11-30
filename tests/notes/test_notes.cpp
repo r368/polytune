@@ -1270,6 +1270,7 @@ static void testSpeed()
 
 int main (int argc, char** argv)
 {
+    std::setvbuf (stdout, nullptr, _IONBF, 0);
     const bool tsanOnly = argc > 1 && std::strcmp (argv[1], "concurrency") == 0;
     if (! tsanOnly)
     {
