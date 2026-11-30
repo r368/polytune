@@ -184,6 +184,12 @@ PolyTuneProcessor::PolyTuneProcessor()
             poly[(size_t) q][(size_t) ch]->setQuality (q);
         }
     }
+    previewMono = std::make_unique<polytune::MonoTuner>();
+    for (int q = 0; q < 2; ++q)
+    {
+        previewPoly[(size_t) q] = std::make_unique<polytune::PolyTuner>();
+        previewPoly[(size_t) q]->setQuality (q);
+    }
     startTimerHz (30);
 }
 
@@ -192,6 +198,14 @@ void PolyTuneProcessor::timerCallback()
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
     noteHooks.pump();
+
+    // Keep audio chunks allocated ahead of the playhead while capturing.
+    if (noteHooks.captureArmed.load())
+    {
+        const double ph = playheadSeconds.load();
+        audioStore.ensure (ph - 0.5, ph + 6.0);
+    }
+    audioStore.collect();
 
     // Learn Scale From MIDI: the notes being held become the custom scale.
     if (getF (apvts, "learnMidi") > 0.5f)
@@ -247,6 +261,13 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         for (int q = 0; q < 2; ++q)
             poly[(size_t) q][(size_t) ch]->prepare (sampleRate, currentBlock);
     }
+
+    previewMono->prepare (sampleRate, currentBlock);
+    for (auto& e : previewPoly) e->prepare (sampleRate, currentBlock);
+    previewBuf.setSize (1, currentBlock);
+    audioStore.setSampleRate (sampleRate);
+    previewKind.store (0);
+    previewPos.store (-1.0);
 
     dryBuffer.setSize (2, currentBlock);
     dryDelay.prepare ({ sampleRate, (juce::uint32) currentBlock, 2 });
@@ -392,7 +413,11 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     if (playing) playheadSeconds.store (blockTime, std::memory_order_relaxed);
     params.blockStartTime = blockTime;
     if (playing)
+    {
         noteHooks.onInputAudio (blockTime, buffer.getReadPointer (0), numSamples, currentRate); // waveform for the note editor
+        if (noteHooks.captureArmed.load (std::memory_order_relaxed))
+            audioStore.write (blockTime, buffer.getReadPointer (0), numSamples);                // audio for in-plugin playback
+    }
     else if (wasPlaying)
         noteHooks.onInputAudio (blockTime, nullptr, 0, currentRate);                           // flush the last partial bin
     wasPlaying = playing;
@@ -422,6 +447,12 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         engineFor (mode, activeQuality, ch)->process (buffer.getWritePointer (ch), numSamples, params);
     }
 
+    // In-plugin playback (note audition / editor playhead) while the DAW is stopped.
+    previewActiveThisBlock = false;
+    if (playing) { if (previewKind.load (std::memory_order_relaxed) != 0) { previewKind.store (0); previewPos.store (-1.0); } }
+    else if (previewKind.load (std::memory_order_acquire) != 0) renderPreview (mode, params, numSamples);
+    const float* prev = previewActiveThisBlock ? previewBuf.getReadPointer (0) : nullptr;
+
     const bool guard = getF (apvts, "clipGuard") > 0.5f;
     for (int i = 0; i < numSamples; ++i)
     {
@@ -431,7 +462,7 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         for (int ch = 0; ch < numCh; ++ch)
         {
             auto* d = buffer.getWritePointer (ch);
-            d[i] = (w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i]) * g;
+            d[i] = (w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i] + (prev != nullptr ? prev[i] : 0.0f)) * g;
             const float a = std::abs (d[i]);
             if (a > peak) peak = a;
         }
@@ -456,6 +487,80 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         meterTarget[(size_t) i].store (tgt[i], std::memory_order_relaxed);
     }
     meterCount.store (n, std::memory_order_release);
+}
+
+polytune::TunerEngine* PolyTuneProcessor::previewEngineFor (int mode, int quality)
+{
+    if (mode == 0) return previewMono.get();
+    return previewPoly[(size_t) juce::jlimit (0, 1, quality)].get();
+}
+
+void PolyTuneProcessor::startPreview (double from, double to, bool loop)
+{
+    previewFrom.store (from);
+    previewTo.store (to > from ? to : from + 0.05);
+    previewKind.store (loop ? 1 : 2, std::memory_order_release);
+    previewSeq.fetch_add (1, std::memory_order_acq_rel);
+}
+
+void PolyTuneProcessor::stopPreview()
+{
+    previewKind.store (0);
+    previewPos.store (-1.0);
+}
+
+void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& params, int n)
+{
+    auto* eng = previewEngineFor (mode, activeQuality);
+    if (previewBuf.getNumSamples() < n) return;                // host broke its block size promise
+    const double latSec = eng->latencySamples() / currentRate;
+    const double from = previewFrom.load(), to = previewTo.load();
+    const int kind = previewKind.load();
+
+    const uint32_t seq = previewSeq.load (std::memory_order_acquire);
+    if (seq != previewSeen)
+    {
+        previewSeen = seq;
+        eng->reset();
+        previewRead = from - kPreviewPreRoll;   // a little lead-in so pitch detection has settled when `from` is heard
+        previewFadeIn = 0;
+    }
+
+    float* pb = previewBuf.getWritePointer (0);
+    audioStore.read (previewRead, pb, n);
+
+    polytune::TunerParams pp = params;
+    pp.hooks = &noteHooks.overrideOnly();       // apply the note edits, never capture
+    pp.blockStartTime = previewRead;
+    eng->process (pb, n, pp);
+
+    // Output time of this block = input time - latency.
+    const double heard = previewRead - latSec;
+    const double blockSec = n / currentRate;
+    const int fadeLen = juce::jmax (1, (int) (0.006 * currentRate));
+
+    // Fade in after a (re)start, and out on the block that reaches the end / loop point.
+    for (int i = 0; i < n; ++i)
+    {
+        float g = previewFadeIn < fadeLen ? (float) previewFadeIn / (float) fadeLen : 1.0f;
+        ++previewFadeIn;
+        const double t = heard + i / currentRate;
+        if (t < from) g = 0.0f;                                   // engine still filling
+        const double toEnd = to - t;
+        if (toEnd < 0.0) g = 0.0f;
+        else if (toEnd < 0.006) g *= (float) (toEnd / 0.006);
+        pb[i] *= g;
+    }
+
+    previewPos.store (heard < from ? from : heard, std::memory_order_relaxed);
+    previewActiveThisBlock = true;
+    previewRead += blockSec;
+
+    if (heard + blockSec >= to)
+    {
+        if (kind == 1) { previewRead = from - kPreviewPreRoll; previewFadeIn = 0; eng->reset(); }   // loop the note
+        else { previewKind.store (0); previewPos.store (-1.0); }
+    }
 }
 
 juce::AudioProcessorEditor* PolyTuneProcessor::createEditor()

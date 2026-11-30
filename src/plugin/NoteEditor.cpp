@@ -226,8 +226,49 @@ void PianoRoll::selectAll()
     repaint();
 }
 
+void PianoRoll::auditionNote (uint32_t id)
+{
+    if (! audition || proc.transportPlaying.load()) return;
+    double t0 = 0.0, t1 = 0.0;
+    {
+        std::lock_guard<std::mutex> lock (proc.sessionMutex);
+        const auto* n = proc.noteHooks.session().findNote (id);
+        if (n == nullptr) return;
+        t0 = n->start; t1 = n->end;
+    }
+    if (! proc.audioStore.hasAudio (t0) && ! proc.audioStore.hasAudio (t1))
+    {
+        if (onInfo) onInfo ("No audio stored for this note yet. Press CAPTURE and play this section once more to hear notes here.");
+        return;
+    }
+    proc.startPreview (t0, t1, true);
+    if (onPlaybackChanged) onPlaybackChanged();
+}
+
+bool PianoRoll::isPlaying() const { return proc.isPreviewing() && ! proc.isPreviewLooping(); }
+
+void PianoRoll::togglePlayback()
+{
+    if (isPlaying()) proc.stopPreview();
+    else if (! proc.transportPlaying.load())
+    {
+        double end = cursorTime + 1.0;
+        {
+            std::lock_guard<std::mutex> lock (proc.sessionMutex);
+            for (const auto& n : proc.noteHooks.session().notes()) end = std::max (end, n.end + 0.5);
+        }
+        proc.startPreview (cursorTime, end, false);
+        if (! proc.audioStore.hasAudio (cursorTime) && onInfo)
+            onInfo ("Nothing stored at the playhead. Audio is kept from CAPTURE passes in this session.");
+    }
+    if (onPlaybackChanged) onPlaybackChanged();
+    repaint();
+}
+
 void PianoRoll::clearAll()
 {
+    proc.stopPreview();
+    proc.audioStore.clear();
     {
         std::lock_guard<std::mutex> lock (proc.sessionMutex);
         proc.noteHooks.session().clear();
@@ -279,7 +320,14 @@ void PianoRoll::timerCallback()
         if (ph < viewStart || ph > viewStart + span * 0.85) viewStart = ph - span * 0.1;
         changed = true;
     }
-    if (changed || proc.noteHooks.captureArmed.load()) repaint();
+    const double pv = proc.previewPos.load();
+    if (pv >= 0.0 && ! proc.isPreviewLooping() && followPlayhead)
+    {
+        const double span = (double) ((float) getWidth() - keysW) / pxPerSec;
+        if (pv < viewStart || pv > viewStart + span * 0.85) viewStart = pv - span * 0.1;
+    }
+    if (changed || proc.noteHooks.captureArmed.load() || pv >= 0.0 || wasPreviewing) repaint();
+    wasPreviewing = pv >= 0.0;
 }
 
 //==============================================================================
@@ -518,6 +566,16 @@ void PianoRoll::paint (juce::Graphics& g)
                     juce::Rectangle<float> (x + 3.0f, 0.0f, 70.0f, rulerH), juce::Justification::centredLeft);
     }
 
+    {
+        const float cx = xForTime (cursorTime);
+        if (cx >= keysW)
+        {
+            juce::Path tri; tri.addTriangle (cx - 6.0f, 2.0f, cx + 6.0f, 2.0f, cx, rulerH - 2.0f);
+            g.setColour (colours::accent);
+            g.fillPath (tri);
+        }
+    }
+
     g.saveState();
     g.reduceClipRegion (juce::Rectangle<int> ((int) keysW, (int) rulerH, getWidth() - (int) keysW, getHeight() - (int) rulerH));
     {
@@ -565,6 +623,22 @@ void PianoRoll::paint (juce::Graphics& g)
     const float px = xForTime (proc.playheadSeconds.load());
     g.setColour (proc.noteHooks.captureArmed.load() ? colours::accent2 : colours::text.withAlpha (0.8f));
     g.drawVerticalLine ((int) px, rulerH, area.getBottom());
+
+    // The editor's own playhead (set by clicking the ruler) and what is being heard right now.
+    {
+        const float cx = xForTime (cursorTime);
+        g.setColour (colours::accent.withAlpha (0.55f));
+        juce::Path line; line.startNewSubPath (cx, rulerH); line.lineTo (cx, area.getBottom());
+        juce::Path dashed; const float dash[] = { 4.0f, 4.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, line, dash, 2);
+        g.fillPath (dashed);
+        const double pv = proc.previewPos.load();
+        if (pv >= 0.0)
+        {
+            g.setColour (colours::accent);
+            g.fillRect (xForTime (pv) - 1.0f, rulerH, 2.0f, area.getBottom() - rulerH);
+        }
+    }
 
     if (drag == Drag::Rubber)
     {
@@ -614,7 +688,14 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
     {
         drag = Drag::Pan; panStartTime = viewStart; panStartMidi = midiTop; return;
     }
-    if (e.position.y < rulerH) return;
+    if (e.position.y < rulerH)
+    {
+        // Ruler: place the editor's playhead; if it is playing, carry on from the new spot.
+        cursorTime = juce::jmax (0.0, timeForX (e.position.x));
+        if (isPlaying()) { proc.stopPreview(); togglePlayback(); }
+        repaint();
+        return;
+    }
 
     uint32_t hit;
     {
@@ -651,6 +732,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         else if (selection.count (hit) == 0)
             selection = { hit };
 
+        auditionNote (hit);   // hear the note (looped while held, so drags are heard live)
         drag = (tool == Tool::Modulation || tool == Tool::Drift) ? Drag::Scale : Drag::Move;
         dragOrig.clear();
         std::lock_guard<std::mutex> lock (proc.sessionMutex);
@@ -722,6 +804,7 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
 
 void PianoRoll::mouseUp (const juce::MouseEvent&)
 {
+    if (proc.isPreviewLooping()) { proc.stopPreview(); if (onPlaybackChanged) onPlaybackChanged(); }
     if (drag == Drag::Rubber && onSelectionChanged) onSelectionChanged();
     drag = Drag::None;
     repaint();
@@ -789,6 +872,7 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
     if (c == '3') { tool = Tool::Modulation; return true; }
     if (c == '4') { tool = Tool::Drift; return true; }
     if (c == '5') { tool = Tool::Split; return true; }
+    if (k == juce::KeyPress::spaceKey) { togglePlayback(); return true; }
     if (k == juce::KeyPress::escapeKey) { selection.clear(); repaint(); return true; }
     return false;
 }
@@ -850,6 +934,16 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     for (auto* b : { &captureBtn, &editsBtn, &snapBtn, &followBtn, &waveBtn }) style (*b, true);
     for (auto* b : { &toolMain, &toolCenter, &toolMod, &toolDrift, &toolSplit }) { style (*b, true); b->setRadioGroupId (77); }
     for (auto* b : { &fitBtn, &centerBtn, &bypassBtn, &resetBtn, &mergeBtn, &clearBtn }) style (*b, false);
+    style (playBtn, false);
+    style (auditionBtn, true);
+    auditionBtn.setToggleState (true, juce::dontSendNotification);
+    auditionBtn.setTooltip ("Click a note to hear it; keep holding while you drag to hear the change live");
+    auditionBtn.onClick = [this] { roll.audition = auditionBtn.getToggleState(); };
+    playBtn.setTooltip ("Play from PolyTune's own playhead (click the time ruler to place it). Space bar works too.");
+    playBtn.onClick = [this] { roll.togglePlayback(); };
+    roll.onPlaybackChanged = [this] { updatePlayButton(); };
+    playTimer.fn = [this] { updatePlayButton(); };
+    playTimer.startTimerHz (8);
 
     captureBtn.setColour (juce::TextButton::buttonOnColourId, colours::accent2.withAlpha (0.45f));
     captureBtn.setColour (juce::TextButton::textColourOnId, colours::text);
@@ -918,7 +1012,7 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     roll.onInfo = [this] (const juce::String& s) { info.setText (s, juce::dontSendNotification); };
 
     hint.setText ("Bar = pitch center.  White line = sung pitch over the steady part, orange = scoops, falls and transitions.  "
-                  "Drag to move (Alt = fine), double-click to center.  1-5 = tools.  Nothing selected = buttons act on all notes.",
+                  "Click a note to hear it, drag to move (Alt = fine), double-click to center.  Click the ruler + PLAY/Space to play here.  1-5 = tools.  Nothing selected = buttons act on all notes.",
                   juce::dontSendNotification);
     hint.setFont (juce::FontOptions (11.0f));
     hint.setColour (juce::Label::textColourId, colours::dim);
@@ -971,6 +1065,13 @@ void NoteEditorPanel::selectTool (PianoRoll::Tool t)
     roll.grabKeyboardFocus();
 }
 
+void NoteEditorPanel::updatePlayButton()
+{
+    const bool daw = proc.transportPlaying.load();
+    playBtn.setEnabled (! daw);
+    playBtn.setButtonText (roll.isPlaying() ? "STOP" : "PLAY");
+}
+
 void NoteEditorPanel::updateCaptureButton()
 {
     captureBtn.setButtonText (captureBtn.getToggleState() ? "CAPTURING..." : "CAPTURE");
@@ -989,19 +1090,21 @@ void NoteEditorPanel::resized()
     info.setBounds (area.removeFromBottom (22));
 
     auto put = [] (juce::Rectangle<int>& row, juce::Component& c, int w) { c.setBounds (row.removeFromLeft (w).reduced (3, 0)); };
-    put (row1, captureBtn, 118);
-    put (row1, editsBtn, 92);
+    put (row1, captureBtn, 112);
+    put (row1, playBtn, 64);
+    put (row1, auditionBtn, 104);
+    put (row1, editsBtn, 88);
     row1.removeFromLeft (8);
-    put (row1, toolMain, 64);
-    put (row1, toolCenter, 112);
-    put (row1, toolMod, 104);
-    put (row1, toolDrift, 64);
-    put (row1, toolSplit, 64);
-    row1.removeFromLeft (8);
-    put (row1, snapBtn, 118);
-    put (row1, waveBtn, 92);
-    put (row1, followBtn, 76);
-    put (row1, fitBtn, 50);
+    put (row1, toolMain, 56);
+    put (row1, toolCenter, 104);
+    put (row1, toolMod, 98);
+    put (row1, toolDrift, 58);
+    put (row1, toolSplit, 56);
+    row1.removeFromLeft (6);
+    put (row1, snapBtn, 112);
+    put (row1, waveBtn, 86);
+    put (row1, followBtn, 68);
+    put (row1, fitBtn, 44);
 
     put (row2, centerBtn, 112);
     put (row2, bypassBtn, 72);

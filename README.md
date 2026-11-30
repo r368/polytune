@@ -12,7 +12,11 @@ A free, real-time auto-tune plugin (VST3 for Windows and macOS, AU and Standalon
 Click **NOTE EDITOR** at the top right.
 
 1. Press **CAPTURE** and play your track (or a section of it) in the DAW. PolyTune listens and draws every note as a blob, chords included: each voice gets its own colour. Recording a section again replaces just that section.
-2. Edit the notes. The auto-tune keeps running on everything you **don't** touch, and the notes you edit override it:
+2. Listen inside PolyTune (with your DAW stopped). PolyTune keeps the audio it heard while capturing, so:
+   - **Click a note** to hear it. Keep the mouse held and it loops, so you hear the note change live while you drag it up or down, or change its vibrato or drift. **HEAR NOTES** turns this on or off.
+   - **Click the time ruler** to place PolyTune's own playhead (the triangle), then press **PLAY** or the space bar to play from there with all your edits and the auto-tune. Click the ruler again while playing to jump.
+   - The audio is kept for this session only, not saved in the project. After reopening a project, capture the section again to hear it here.
+3. Edit the notes. The auto-tune keeps running on everything you **don't** touch, and the notes you edit override it:
    - **Drag a note up or down** to move it. It snaps to the scale (SNAP TO SCALE), or hold **Alt** for fine, unsnapped moves. You can move a note out of the key on purpose.
    - **Up/Down arrows** move a semitone; **Shift+Up/Down** move an octave.
    - **FLATTEN** removes drift and vibrato: 0% keeps the natural movement, 100% makes the note dead straight.
@@ -24,7 +28,7 @@ Click **NOTE EDITOR** at the top right.
    - **NOTE DETAIL** sets how finely the performance is split into notes. Higher values give every section that sits flat or sharp, and every new syllable, its own note. Your edits are kept when you change it.
    - **CORRECT PITCH** (Melodyne's macro): set CENTER (how far each note's centre moves onto its scale note) and DRIFT (how much slow wander is removed, vibrato kept), then press APPLY CORRECTION.
    - The pitch line runs continuously through every note and the transitions between them: white over the steady part of a note, orange where the pitch is moving (scoops, falls, transitions). Where you've edited a note, a faint grey line shows what was originally sung.
-3. **EDITS ON/OFF** lets you A/B your manual edits against plain auto-tune. **NOTE TRANSITION** sets how quickly edited notes glide into their new pitch.
+4. **EDITS ON/OFF** lets you A/B your manual edits against plain auto-tune. **NOTE TRANSITION** sets how quickly edited notes glide into their new pitch.
 
 Edits are saved with your DAW project. Corrections are applied live during playback (no audio is rendered or stored), so you can keep changing the auto-tune settings afterwards. Because edits are tied to the song timeline, capture and edit with the plugin on the same track and at the same position you'll play back from.
 

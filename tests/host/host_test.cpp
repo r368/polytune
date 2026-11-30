@@ -92,7 +92,11 @@ static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juc
         }
         p.processBlock (buf, midi);
         if (record) for (int ch = 0; ch < 2; ++ch) record->copyFrom (ch, b * block, buf, ch, 0, block);
-        if (b % 4 == 0) { std::lock_guard<std::mutex> l (p.sessionMutex); p.noteHooks.pump(); }
+        if (b % 4 == 0)
+        {
+            std::lock_guard<std::mutex> l (p.sessionMutex); p.noteHooks.pump();
+            if (p.noteHooks.captureArmed.load()) p.audioStore.ensure (ph.time - 0.5, ph.time + 6.0);   // what the plugin's timer does
+        }
     }
     std::lock_guard<std::mutex> l (p.sessionMutex);
     p.noteHooks.pump (true);
@@ -220,6 +224,7 @@ int main()
     setParam (*pv, "mode", 0); setParam (*pv, "key", 0); setParam (*pv, "scale", 1); setParam (*pv, "retune", 0);
     pv->prepareToPlay (48000.0, 512);
     pv->noteHooks.captureArmed = true;
+    pv->audioStore.ensure (0.0, 6.0);
     juce::AudioBuffer<float> vin; runPass (*pv, phv, 3.6, &vin, vocal);
     pv->noteHooks.captureArmed = false;
     {
@@ -259,6 +264,72 @@ int main()
                     if (auto* b = dynamic_cast<juce::TextButton*> (cc))
                         if (b->getButtonText() == "FIT") b->onClick();
         snapshot (*ed, out.getChildFile ("editor_vocal.png"));
+    }
+
+    // In-plugin playback: with the DAW stopped (silent input), clicking a note plays the stored
+    // audio of that note WITH its edit; PLAY plays a section with auto-tune applied.
+    {
+        auto listen = [&] (double from, double to, bool loop, double seconds)
+        {
+            pv->startPreview (from, to, loop);
+            phv.playing = false;
+            juce::AudioBuffer<float> rec; runPass (*pv, phv, seconds, &rec, [] (double, int) { return 0.0f; });
+            phv.playing = true;
+            return rec;
+        };
+        double n4s = 2.58, n4e = 3.38, n2s = 0.88, n2e = 1.33;
+        {
+            std::lock_guard<std::mutex> l (pv->sessionMutex);
+            const auto& ns = pv->noteHooks.session().notes();
+            if (ns.size() == 4) { n4s = ns[3].start; n4e = ns[3].end; n2s = ns[1].start; n2e = ns[1].end; }
+        }
+        auto a = listen (n4s, n4e, true, 2.0);
+        pv->stopPreview();
+        // The note is heard after the engine latency plus a 30 ms lead-in, then loops.
+        const double lat2 = pv->getLatencySamples() / 48000.0 + 0.03;
+        const float heard4 = pitchIn (a, lat2 + 0.05, 360, 420);
+        std::printf ("preview: note 4 (sung 64.70, edited to 67) heard at %.3f, peak %.3f\n", heard4, a.getMagnitude (0, a.getNumSamples()));
+        // Same note through the normal DAW-playback path, for comparison (scoop and fall included in both).
+        juce::AudioBuffer<float> played; runPass (*pv, phv, 3.6, &played, vocal);
+        const float played4 = pitchIn (played, n4s + pv->getLatencySamples() / 48000.0 + 0.05, 360, 420);
+        std::printf ("preview: same note during DAW playback %.3f\n", played4);
+        check (std::abs (heard4 - played4) < 0.06f && heard4 > 66.5f && a.getMagnitude (0, a.getNumSamples()) > 0.05f,
+               "clicking a note plays it with its edit (moved up to G4), same as DAW playback");
+        writeWav (a, out.getChildFile ("preview_note4.wav"));
+
+        // Dragging while the note loops: the new pitch is heard on the next pass, no restart needed.
+        {
+            pv->startPreview (n4s, n4e, true);
+            phv.playing = false;
+            juce::AudioBuffer<float> before; runPass (*pv, phv, 0.3, &before, [] (double, int) { return 0.0f; });
+            {
+                std::lock_guard<std::mutex> l (pv->sessionMutex);
+                auto& s = pv->noteHooks.session();
+                if (s.notes().size() == 4) s.setEditedPitch (s.notes()[3].id, 69.0f);
+                s.publish();
+            }
+            juce::AudioBuffer<float> after; runPass (*pv, phv, 2.0, &after, [] (double, int) { return 0.0f; });
+            phv.playing = true;
+            pv->stopPreview();
+            float best = 0.0f;   // pitch of the strongest window after the change
+            for (double t = 0.0; t < 1.2; t += 0.1) { const float m = pitchIn (after, t, 420, 470); if (std::abs (m - 69.0f) < std::abs (best - 69.0f)) best = m; }
+            std::printf ("preview: after dragging to A4 during the loop, heard %.3f\n", best);
+            check (std::abs (best - 69.0f) < 0.1f, "a pitch drag is heard live while the note loops");
+            std::lock_guard<std::mutex> l (pv->sessionMutex);
+            auto& s = pv->noteHooks.session();
+            if (s.notes().size() == 4) s.setEditedPitch (s.notes()[3].id, 67.0f);
+            s.publish();
+        }
+
+        auto b = listen (n2s, n2e + 0.3, false, 1.2);
+        const float heard2 = pitchIn (b, 0.15, 315, 345);
+        std::printf ("preview: section with note 2 (sung 63.75) heard at %.3f; still playing after end: %d\n", heard2, (int) pv->isPreviewing());
+        check (std::abs (heard2 - 64.0f) < 0.1f, "PLAY from the editor playhead plays the section auto-tuned (E4)");
+        check (! pv->isPreviewing(), "playback stops at the end of the section");
+
+        pv->startPreview (n4s, n4e, true);
+        juce::AudioBuffer<float> c; runPass (*pv, phv, 0.2, &c, [] (double, int) { return 0.0f; });   // DAW playing
+        check (! pv->isPreviewing() && c.getMagnitude (0, c.getNumSamples()) < 1.0e-4f, "editor playback stops when the DAW plays");
     }
 
     // ---- Plugin-level control checks: every new control is wired to the engines. ----------

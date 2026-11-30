@@ -5,6 +5,7 @@
 #include <memory>
 #include "TunerParams.h"
 #include "notes/NoteHooks.h"
+#include "notes/AudioStore.h"
 #include <mutex>
 
 namespace polytune { class MonoTuner; class PolyTuner; }
@@ -60,6 +61,19 @@ public:
     polytune::notes::NoteHooks noteHooks;
     std::mutex sessionMutex;
     std::atomic<double> playheadSeconds { 0.0 };
+
+    // Captured input audio (channel 0) on the song timeline, recorded while CAPTURE is on, so
+    // the note editor can play notes and sections by itself. Not saved with the project.
+    polytune::notes::AudioStore audioStore;
+
+    // In-plugin playback of the captured audio WITH the current edits and auto-tune applied
+    // (Melodyne-style note audition and playhead). Only while the DAW transport is stopped.
+    // Message thread: start/stop. previewPos is the timeline time being heard (-1 = idle).
+    void startPreview (double from, double to, bool loop);
+    void stopPreview();
+    bool isPreviewing() const noexcept { return previewKind.load (std::memory_order_relaxed) != 0; }
+    bool isPreviewLooping() const noexcept { return previewKind.load (std::memory_order_relaxed) == 1; }
+    std::atomic<double> previewPos { -1.0 };
     std::atomic<bool> transportPlaying { false };
 
 private:
@@ -73,6 +87,21 @@ private:
     polytune::TunerEngine* engineFor (int mode, int quality, int ch);
     int latencyFor (int mode, int quality) const;
     std::array<bool, 128> midiHeld {};
+
+    // Preview player state (audio thread owns the non-atomic members).
+    std::atomic<int> previewKind { 0 };          // 0 off, 1 loop (audition), 2 play to end
+    std::atomic<double> previewFrom { 0.0 }, previewTo { 0.0 };
+    std::atomic<uint32_t> previewSeq { 0 };
+    static constexpr double kPreviewPreRoll = 0.03;   // seconds of audio fed before the note starts
+    uint32_t previewSeen = 0;
+    double previewRead = 0.0;
+    int previewFadeIn = 0;
+    std::unique_ptr<polytune::MonoTuner> previewMono;
+    std::array<std::unique_ptr<polytune::PolyTuner>, 2> previewPoly;
+    polytune::TunerEngine* previewEngineFor (int mode, int quality);
+    void renderPreview (int mode, const polytune::TunerParams& params, int numSamples);
+    juce::AudioBuffer<float> previewBuf;
+    bool previewActiveThisBlock = false;
 
     juce::AudioBuffer<float> dryBuffer;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> dryDelay { 1 << 16 };

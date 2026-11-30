@@ -39,12 +39,22 @@ public:
     void setDetail (float detail01);                                   // re-split notes, edits kept
     void correctPitchMacro (float centreAmount, float driftAmount);    // Melodyne "Correct Pitch"
 
+    // In-plugin playback (DAW stopped): click a note to hear it (looped while the mouse is held,
+    // so pitch drags are heard live); click the ruler to place the editor's own playhead and
+    // play from it with PLAY or the space bar.
+    void togglePlayback();
+    bool isPlaying() const;
+    bool audition = true;
+    double cursorTime = 0.0;
+    std::function<void()> onPlaybackChanged;
+
     Tool tool = Tool::Main;
     bool snapToScale = true;
     bool followPlayhead = true;
     bool showWaveform = true;
     std::function<void()> onSelectionChanged;
     std::function<void (const juce::String&)> onInfo;   // hover/selection readout
+    void auditionNote (uint32_t id);
     float selectionModulation() const;
     float selectionDrift() const;
 
@@ -83,6 +93,7 @@ private:
     double panStartTime = 0.0;
     float panStartMidi = 0.0f;
     uint64_t lastRevision = ~uint64_t (0);
+    bool wasPreviewing = false;
     std::vector<std::pair<float, float>> waveScratch;
 };
 
@@ -90,6 +101,7 @@ class NoteEditorPanel : public juce::Component
 {
 public:
     explicit NoteEditorPanel (PolyTuneProcessor& p);
+    ~NoteEditorPanel() override { playTimer.stopTimer(); if (proc.isPreviewLooping()) proc.stopPreview(); }
     void resized() override;
     void paint (juce::Graphics&) override;
 
@@ -104,7 +116,10 @@ private:
                      toolMain { "MAIN" }, toolCenter { "PITCH CENTER" }, toolMod { "MODULATION" },
                      toolDrift { "DRIFT" }, toolSplit { "SPLIT" },
                      centerBtn { "CENTER NOTES" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
-                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" }, correctBtn { "APPLY CORRECTION" };
+                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" }, correctBtn { "APPLY CORRECTION" },
+                     playBtn { "PLAY" }, auditionBtn { "HEAR NOTES" };
+    void updatePlayButton();
+    struct PlayTimer : juce::Timer { std::function<void()> fn; void timerCallback() override { fn(); } } playTimer;
     juce::Slider modSlider, driftSlider, transitionSlider, detailSlider, corrCentreSlider, corrDriftSlider;
     juce::Label modLabel, driftLabel, transitionLabel, info, hint, detailLabel, corrCentreLabel, corrDriftLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transitionAtt;
