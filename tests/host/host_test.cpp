@@ -126,7 +126,7 @@ int main()
         auto& s = p->noteHooks.session();
         nNotes = s.notes().size();
         { int hist[9] = {0}; for (auto& f : s.frames()) hist[juce::jlimit(0,8,f.count)]++;
-          std::printf ("frames %d, by count: 0:%d 1:%d 2:%d 3:%d 4:%d\n", (int) s.frames().size(), hist[0],hist[1],hist[2],hist[3],hist[4]);
+          std::printf ("frames %d, by count: 0:%d 1:%d 2:%d 3:%d 4:%d\n", (int) s.frames().size(), hist[0],hist[1],hist[2],hist[3],hist[4]); }
         for (auto& n : s.notes())
         {
             std::printf ("  note v%d %.3f-%.3f centre %.2f\n", n.voice, n.start, n.end, n.originalCentre);
