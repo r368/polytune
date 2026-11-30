@@ -1091,8 +1091,338 @@ static void testV1Load()
     CHECK (t.notes().size() == 8 && t.notes()[2].modScale == 0.75f && t.notes()[5].driftScale == 0.0f && ! t.notes()[0].drift.empty(), "v1 field mapping");
     const std::string v2 = t.serialize();
     NoteSession u;
-    CHECK (v2[4] == 2 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v2");
+    CHECK (v2[4] == 3 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v3 (current version)");
     std::printf ("  v1 %zu bytes -> v2 %zu bytes (adds stable range, drift curve, vibrato, amplitudes)\n", v1.size(), v2.size());
+}
+
+
+// ===========================================================================================
+//  Melodyne-style note separation, detail, through-line, macros
+// ===========================================================================================
+// One sung line: pitch(t) and amp(t), sampled every hop with 3 c noise.
+template <typename PitchFn, typename AmpFn>
+static std::vector<CaptureFrame> sungLine (double t0, double t1, double hop, unsigned seed, PitchFn pitch, AmpFn amp)
+{
+    std::mt19937 rng (seed);
+    std::normal_distribution<float> nd (0.0f, 0.03f);
+    std::vector<CaptureFrame> out;
+    for (long i = 0;; ++i)
+    {
+        const double t = t0 + (double) i * hop;
+        if (t >= t1) break;
+        const float a = amp (t);
+        if (! (a > 0.0f)) continue;   // unvoiced
+        CaptureFrame f; f.time = t; f.count = 1; f.midi[0] = pitch (t) + nd (rng); f.amp[0] = a;
+        out.push_back (f);
+    }
+    return out;
+}
+
+static size_t captureInto (NoteSession& s, const std::vector<CaptureFrame>& fr)
+{
+    s.addFrames (fr.data(), fr.size());
+    s.endTake();
+    s.segmentPending();
+    return s.notes().size();
+}
+
+// held 62 for 1.2 s that sags by `sag` semitones between 1.5 and 1.5 + len s (25 ms ramps)
+static float sagPitch (double t, float sag, double len, float vib)
+{
+    const double a = 1.5, b = 1.5 + len, r = 0.025;
+    double u = 0.0;
+    if (t > a - r && t < a + r) u = (t - (a - r)) / (2 * r);
+    else if (t >= a + r && t <= b - r) u = 1.0;
+    else if (t > b - r && t < b + r) u = 1.0 - (t - (b - r)) / (2 * r);
+    return 62.0f - sag * (float) u + vib * (float) std::sin (2 * kPi * 5.5 * (t - 1.0));
+}
+
+static std::string notesStr (const NoteSession& s)
+{
+    std::string r;
+    char b[64];
+    for (const Note& n : s.notes()) { std::snprintf (b, sizeof b, " %.2f@%.3f-%.3f", n.originalCentre, n.start, n.end); r += b; }
+    return r;
+}
+
+static void testSeparation()
+{
+    std::printf ("[Melodyne-style separation: vibrato, plateaus, syllables, detail]\n");
+    const double hop = 128.0 / 44100.0;
+    auto flatAmp = [] (double) { return 0.2f; };
+    // wide vibrato stays one note
+    for (int k = 0; k < 6; ++k)
+    {
+        const float depth = k % 2 ? 0.8f : 0.6f;
+        const double hp = k >= 4 ? 256.0 / 48000.0 : hop;
+        const float ph = 1.1f * (float) k;
+        for (float detail : { 0.5f, 1.0f })
+        {
+            SegmentationConfig cfg; cfg.detail = detail;
+            NoteSession s (cfg);
+            captureInto (s, sungLine (1.0, 2.4, hp, 20 + (unsigned) k, [&] (double t) { return 62.0f + depth * (float) std::sin (2 * kPi * 5.5 * (t - 1.0) + ph); }, flatAmp));
+            const bool one = s.notes().size() == 1 && std::fabs (s.notes()[0].originalCentre - 62.0f) < 0.05f;
+            if (detail == 0.5f) CHECK (one, "+-%.0f c vibrato @5.5 Hz, phase %.1f, detail 0.5: one note (%zu:%s)", depth * 100, ph, s.notes().size(), notesStr (s).c_str());
+            else if (k < 2) std::printf ("  +-%.0f c vibrato @5.5 Hz at detail 1.0: %zu note(s)\n", depth * 100, s.notes().size());
+            if (detail == 1.0f && k < 2) CHECK (one, "vibrato at detail 1 (%zu)", s.notes().size());
+        }
+    }
+    // a held note that sags 45 c for 200 ms: 3 notes at detail 0.5 (62 | 61.55 | 62), 1 at detail 0
+    {
+        NoteSession s;
+        const auto fr = sungLine (1.0, 2.2, hop, 31, [] (double t) { return sagPitch (t, 0.45f, 0.2, 0.0f); }, flatAmp);
+        captureInto (s, fr);
+        const size_t n5 = s.notes().size();
+        std::printf ("  45 c sag for 200 ms, detail 0.5:%s\n", notesStr (s).c_str());
+        CHECK (n5 >= 2 && n5 <= 3, "sag -> 2..3 notes at detail 0.5 (%zu)", n5);
+        bool sagNote = false;
+        for (const Note& n : s.notes())
+            if (std::fabs (n.originalCentre - 61.55f) < 0.08f && n.start > 1.42 && n.start < 1.55 && n.end > 1.65 && n.end < 1.78) sagNote = true;
+        CHECK (sagNote, "the sag is a note of its own at 61.55 (%s)", notesStr (s).c_str());
+        s.setDetail (0.0f);
+        CHECK (s.detail() == 0.0f && s.notes().size() == 1, "detail 0: one note (%zu)", s.notes().size());
+        s.setDetail (0.5f);
+        CHECK (s.notes().size() == n5, "back to detail 0.5 (%zu)", s.notes().size());
+        // shorter / smaller sags
+        for (float sag : { 0.25f, 0.35f, 0.45f, 0.6f })
+            for (double len : { 0.1, 0.15, 0.3 })
+            {
+                std::printf ("    sag %.0f c x %.0f ms:", sag * 100, len * 1000);
+                for (float d : { 0.0f, 0.5f, 1.0f })
+                {
+                    SegmentationConfig cfg; cfg.detail = d;
+                    NoteSession q (cfg);
+                    std::printf (" detail %.1f -> %zu", d, captureInto (q, sungLine (1.0, 2.2, hop, 32, [&] (double t) { return sagPitch (t, sag, len, 0.0f); }, flatAmp)));
+                }
+                std::printf ("\n");
+            }
+        // with +-30 c vibrato on top, a 300 ms sag
+        NoteSession v;
+        captureInto (v, sungLine (1.0, 2.2, hop, 33, [] (double t) { return sagPitch (t, 0.5f, 0.3, 0.3f); }, flatAmp));
+        std::printf ("  50 c sag for 300 ms under +-30 c vibrato, detail 0.5:%s\n", notesStr (v).c_str());
+        CHECK (v.notes().size() >= 2 && v.notes().size() <= 3, "sag under vibrato -> 2..3 notes (%zu)", v.notes().size());
+    }
+    // a slow linear drift of 40 c over 0.8 s is drift, not a new note
+    {
+        NoteSession s;
+        captureInto (s, sungLine (1.0, 1.8, hop, 34, [] (double t) { return 62.0f - 0.4f * (float) (t - 1.0) / 0.8f; }, flatAmp));
+        CHECK (s.notes().size() == 1, "slow drift stays one note (%zu)", s.notes().size());
+    }
+    // same pitch, two syllables: a 12 dB amplitude dip between them (voiced throughout)
+    for (int variant = 0; variant < 2; ++variant)
+    {
+        const float dipDb = variant == 0 ? 12.0f : 3.0f;
+        auto amp = [&] (double t) {
+            const double x = (t - 1.45) / 0.05;   // raised cosine valley, 100 ms wide
+            const double v = std::fabs (x) < 1.0 ? 0.5 * (1.0 + std::cos (kPi * x)) : 0.0;
+            return 0.25f * (float) std::pow (10.0, -dipDb * v / 20.0) * (float) std::min (1.0, (t - 1.0) / 0.03);
+        };
+        NoteSession s;
+        captureInto (s, sungLine (1.0, 1.9, hop, 40, [] (double t) { return 60.0f + 0.2f * (float) std::sin (2 * kPi * 5.0 * (t - 1.0)); }, amp));
+        if (variant == 0)
+        {
+            std::printf ("  repeated note with a 12 dB dip:%s\n", notesStr (s).c_str());
+            CHECK (s.notes().size() == 2 && std::fabs (s.notes()[0].end - 1.45) < 0.02 && std::fabs (s.notes()[0].originalCentre - s.notes()[1].originalCentre) < 0.05f,
+                   "12 dB dip splits the repeated note at the valley (%zu:%s)", s.notes().size(), notesStr (s).c_str());
+        }
+        else CHECK (s.notes().size() == 1, "3 dB dip does not split (%zu)", s.notes().size());
+    }
+    // the reference melody gets finer at detail 1 and stays 8 notes at 0 / 0.5
+    {
+        const double T0 = 10.0;
+        NoteSession s;
+        captureInto (s, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+        const size_t n5 = s.notes().size();
+        s.setDetail (0.0f); const size_t n0 = s.notes().size();
+        s.setDetail (1.0f); const size_t n1 = s.notes().size();
+        std::printf ("  reference melody: detail 0 -> %zu, 0.5 -> %zu, 1 -> %zu notes\n", n0, n5, n1);
+        CHECK (n5 == 8 && n0 == 8 && n1 >= 8, "detail on the melody");
+    }
+    // effectiveConfig
+    {
+        SegmentationConfig c;
+        const SegmentationConfig e = effectiveConfig (c);
+        CHECK (e.splitSemis == c.splitSemis && e.minNoteLength == c.minNoteLength && e.plateauSemis == c.plateauSemis && e.ampDipDb == c.ampDipDb, "detail 0.5 = config as written");
+        c.detail = 1.0f; const SegmentationConfig f = effectiveConfig (c);
+        c.detail = 0.0f; const SegmentationConfig g = effectiveConfig (c);
+        CHECK (f.plateauSemis < e.plateauSemis && g.plateauSemis > e.plateauSemis && f.ampDipDb < e.ampDipDb && g.splitSemis > e.splitSemis, "detail scales the thresholds");
+    }
+}
+
+static void testDetailEdits()
+{
+    std::printf ("[setDetail keeps edits]\n");
+    const double hop = 128.0 / 44100.0;
+    auto flatAmp = [] (double) { return 0.2f; };
+    // coarse note edited, then re-segmented finer: every piece keeps the edit and sounds the same
+    {
+        SegmentationConfig cfg; cfg.detail = 0.0f;
+        NoteSession s (cfg);
+        captureInto (s, sungLine (1.0, 2.2, hop, 31, [] (double t) { return sagPitch (t, 0.45f, 0.2, 0.0f); }, flatAmp));
+        CHECK (s.notes().size() == 1, "one coarse note");
+        if (s.notes().size() != 1) return;
+        const Note o = s.notes()[0];
+        s.setEditedPitch (o.id, o.originalCentre + 2.0f);
+        s.setModulation (o.id, 0.5f);
+        const Note oe = *s.findNote (o.id);
+        s.setDetail (0.5f);
+        bool allManual = s.notes().size() >= 2, sameSound = true, idKept = false;
+        double worst = 0;
+        for (const Note& n : s.notes())
+        {
+            allManual = allManual && n.state == NoteState::Manual && n.modScale == 0.5f && n.driftScale == 1.0f
+                        && std::fabs ((n.editedPitch - n.originalCentre) - (oe.editedPitch - oe.originalCentre)) < 1e-4f;
+            idKept = idKept || n.id == o.id;
+            for (const PitchPoint& p : n.curve)
+                if (p.time > n.stableStart + 0.03 && p.time < n.stableEnd - 0.03)
+                    worst = std::max (worst, 100.0 * std::fabs (n.mapPitch (p.time, p.midi) - oe.mapPitch (p.time, p.midi)));
+        }
+        sameSound = worst < 6.0;
+        std::printf ("  coarse edit (+2 st, modulation 0.5) -> %zu notes at detail 0.5, all Manual: %s, max sound difference in the stable parts %.1f c\n",
+                     s.notes().size(), allManual ? "yes" : "no", worst);
+        CHECK (allManual && idKept, "edit mapped onto every finer note, id kept");
+        CHECK (sameSound, "finer notes sound like the edited coarse note (%.1f c)", worst);
+        // flatten the middle (sag) note only, then go coarse: the big note's edit wins (majority)
+        s.setDetail (0.0f);
+        CHECK (s.notes().size() == 1 && s.notes()[0].state == NoteState::Manual && s.notes()[0].id == o.id
+               && std::fabs (s.notes()[0].editedPitch - oe.editedPitch) < 0.02f && s.notes()[0].modScale == 0.5f, "back to coarse: edit restored");
+    }
+    // bypass / flatten on the melody, then finer and coarser
+    {
+        const double T0 = 10.0;
+        NoteSession s;
+        captureInto (s, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+        if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+        const Note n4 = s.notes()[4], n7 = s.notes()[7], n1 = s.notes()[1];
+        s.setState (n4.id, NoteState::Bypass);
+        s.setFlatten (n7.id, 1.0f); s.setEditedPitch (n7.id, 59.0f);
+        s.setEditedPitch (n1.id, 63.0f);
+        for (float d : { 1.0f, 0.0f, 0.5f })
+        {
+            s.setDetail (d);
+            bool ok = true; int bypass = 0, manual = 0;
+            for (const Note& n : s.notes())
+            {
+                const double mid = 0.5 * (n.start + n.end);
+                const bool in4 = mid > n4.start && mid < n4.end, in7 = mid > n7.start && mid < n7.end, in1 = mid > n1.start && mid < n1.end;
+                if (n.state == NoteState::Bypass) ++bypass;
+                if (n.state == NoteState::Manual) ++manual;
+                if (in4) ok = ok && n.state == NoteState::Bypass;
+                else if (in7) ok = ok && n.state == NoteState::Manual && n.modScale == 0.0f && n.driftScale == 0.0f && n.editedPitch == 59.0f;
+                else if (in1) ok = ok && n.state == NoteState::Manual && std::fabs (n.editedPitch - (63.0f + n.originalCentre - n1.originalCentre)) < 1e-4f;
+                else ok = ok && n.state == NoteState::Auto;
+            }
+            std::printf ("  melody at detail %.1f: %zu notes, %d bypass, %d manual\n", d, s.notes().size(), bypass, manual);
+            CHECK (ok && bypass >= 1, "edits follow the notes at detail %.1f", d);
+        }
+        CHECK (s.findNote (n4.id) && s.findNote (n7.id) && s.findNote (n1.id), "ids survive a round trip through other details");
+    }
+}
+
+static void testDetailSerialize()
+{
+    std::printf ("[serialization v3: frames + detail]\n");
+    const double hop = 128.0 / 44100.0;
+    NoteSession s;
+    captureInto (s, sungLine (1.0, 2.2, hop, 31, [] (double t) { return sagPitch (t, 0.45f, 0.2, 0.0f); }, [] (double) { return 0.2f; }));
+    captureInto (s, render ({ melody (3.0) }, 3.0, 6.7, hop, 7));
+    s.setDetail (0.8f);
+    s.setEditedPitch (s.notes()[1].id, 64.0f);
+    const std::string a = s.serialize();
+    NoteSession t;
+    CHECK (a[4] == 3 && t.deserialize (a) && t.detail() == 0.8f && sameNotes (s, t) && t.serialize() == a, "v3 round trip keeps frames, notes and detail");
+    // the loaded session re-segments from its own frames
+    NoteSession u = t;
+    u.setDetail (0.5f); t.setDetail (0.5f); s.setDetail (0.5f);
+    CHECK (sameNotes (s, t), "re-segmenting the loaded session gives the same notes");
+    // v2 data (no detail) still loads, with the default detail
+    std::string v2 = a.substr (0, a.size() - 4); v2[4] = 2;
+    NoteSession w, ref;
+    ref.deserialize (a);
+    CHECK (w.deserialize (v2) && w.detail() == 0.5f && sameNotes (w, ref), "v2 data (no detail) loads with the default detail, notes as stored");
+    std::string bad = a; bad.back() = (char) 0x7f;   // detail out of range / NaN
+    NoteSession x;
+    CHECK (! x.deserialize (bad), "bad detail rejected");
+    std::printf ("  %zu frames + %zu notes -> %zu bytes\n", s.frames().size(), s.notes().size(), a.size());
+}
+
+static void testThroughLine()
+{
+    std::printf ("[through-line: voiceTrack / editedTrack]\n");
+    const double hop = 128.0 / 44100.0;
+    // 60 -> 62 legato (30 ms glide), then 150 ms of silence, then 64
+    Voice v { { 1.0, 1.4, 60, 0.2f, 5.5f, 0 }, { 1.4, 1.8, 62, 0.2f, 5.5f, 1 }, { 1.95, 2.4, 64, 0.2f, 5.5f, 2 } };
+    NoteSession s;
+    captureInto (s, render ({ v }, 1.0, 2.4, hop, 12));
+    CHECK (s.notes().size() == 3, "3 notes (%zu)", s.notes().size());
+    if (s.notes().size() != 3) return;
+    std::vector<PitchPoint> tr;
+    s.voiceTrack (0, 0.0, 10.0, tr);
+    size_t breaks = 0, pts = 0; double maxJump = 0, breakT = 0;
+    for (size_t i = 0; i < tr.size(); ++i)
+    {
+        if (NoteSession::isTrackBreak (tr[i])) { ++breaks; breakT = tr[i].time; continue; }
+        ++pts;
+        if (i > 0 && ! NoteSession::isTrackBreak (tr[i - 1]) && tr[i].time < 1.85) maxJump = std::max (maxJump, (double) std::fabs (tr[i].midi - tr[i - 1].midi));
+    }
+    size_t curvePts = 0;
+    for (const Note& n : s.notes()) curvePts += n.curve.size();
+    std::printf ("  %zu points, %zu break(s) (at %.3f s), max step across the legato transition %.2f st\n", pts, breaks, breakT, maxJump);
+    CHECK (pts == curvePts && breaks == 1 && breakT > 1.8 && breakT < 1.95, "one break, in the silence");
+    CHECK (maxJump < 0.3, "continuous across the legato transition (%.2f)", maxJump);
+    CHECK (! NoteSession::isTrackBreak (tr.front()) && ! NoteSession::isTrackBreak (tr.back()), "no break at the ends");
+    std::vector<PitchPoint> part;
+    s.voiceTrack (0, 1.3, 1.5, part);
+    CHECK (! part.empty() && part.front().time >= 1.3 && part.back().time <= 1.5, "range query");
+    // edited line: unedited -> sung; second note +2 st -> connected smoothly
+    std::vector<PitchPoint> ed;
+    s.editedTrack (0, 0.0, 10.0, ed);
+    bool same = ed.size() == tr.size();
+    for (size_t i = 0; same && i < ed.size(); ++i) same = NoteSession::isTrackBreak (ed[i]) ? NoteSession::isTrackBreak (tr[i]) : ed[i].midi == tr[i].midi;
+    CHECK (same, "no edits: editedTrack == voiceTrack");
+    const Note b = s.notes()[1];
+    s.setEditedPitch (b.id, b.originalCentre + 2.0f);
+    s.editedTrack (0, 0.0, 10.0, ed);
+    double inB = 0, inA = 0, jump = 0;
+    const Note& a = s.notes()[0];
+    for (size_t i = 0; i < ed.size(); ++i)
+    {
+        if (NoteSession::isTrackBreak (ed[i])) continue;
+        const double t = ed[i].time;
+        if (t > b.stableStart + 0.16 && t < b.stableEnd) inB = std::max (inB, (double) std::fabs (ed[i].midi - (tr[i].midi + 2.0f)));
+        if (t > a.stableStart && t < a.stableEnd - 0.16) inA = std::max (inA, (double) std::fabs (ed[i].midi - tr[i].midi));
+        if (i > 0 && ! NoteSession::isTrackBreak (ed[i - 1]) && t < 1.85) jump = std::max (jump, (double) std::fabs (ed[i].midi - ed[i - 1].midi));
+    }
+    std::printf ("  edited +2 st: inside the edited note %.4f st off, inside its neighbour %.4f st off, max step %.2f st\n", inB, inA, jump);
+    CHECK (inB < 1e-4 && inA < 1e-4, "editedTrack follows mapPitch inside the notes");
+    CHECK (jump < 0.4, "edited line stays connected (%.2f st per point)", jump);
+}
+
+static void testMacros()
+{
+    std::printf ("[macros: correct pitch centre / drift]\n");
+    NoteSession s;
+    const double hop = 128.0 / 44100.0;
+    Voice v { { 1.0, 1.5, 60.3f, 0.0f, 5, 0, 0.1f }, { 1.6, 2.1, 63.8f, 0.0f, 5, 0 }, { 2.2, 2.7, 65.4f, 0.0f, 5, 0 } };
+    captureInto (s, render ({ v }, 1.0, 2.7, hop, 3));
+    CHECK (s.notes().size() == 3, "3 notes");
+    if (s.notes().size() != 3) return;
+    const uint32_t a = s.notes()[0].id, b = s.notes()[1].id, c = s.notes()[2].id;
+    const float ca = s.notes()[0].originalCentre, cb = s.notes()[1].originalCentre;
+    s.setState (c, NoteState::Bypass);
+    CHECK (s.correctPitchCentre ({ a, b, c, 999 }, 0.5f) == 2, "two notes changed (bypass and unknown skipped)");
+    CHECK (std::fabs (s.findNote (a)->editedPitch - (ca + 0.5f * (60.0f - ca))) < 1e-4f && s.findNote (a)->state == NoteState::Manual
+           && std::fabs (s.findNote (b)->editedPitch - (cb + 0.5f * (64.0f - cb))) < 1e-4f && s.findNote (c)->state == NoteState::Bypass, "50%% toward the semitone");
+    s.correctPitchCentre ({ a, b }, 1.0f);
+    CHECK (s.findNote (a)->editedPitch == 60.0f && s.findNote (b)->editedPitch == 64.0f, "100%% on the grid");
+    s.correctPitchCentre ({ b }, 1.0f, [] (float m) { return 2.0f * std::round (m / 2.0f) + 1.0f; });   // odd semitones only
+    CHECK (std::fabs (s.findNote (b)->editedPitch - 65.0f) < 1e-5f || std::fabs (s.findNote (b)->editedPitch - 63.0f) < 1e-5f, "custom snap");
+    CHECK (s.correctPitchDrift ({ a }, 0.5f) == 1 && s.findNote (a)->driftScale == 0.5f, "drift 50%%");
+    s.correctPitchDrift ({ a }, 1.0f);
+    CHECK (s.findNote (a)->driftScale == 0.0f && s.findNote (a)->modScale == 1.0f, "drift removed, modulation untouched");
+    s.resetNote (b);
+    s.correctPitchDrift ({ b }, 0.25f);
+    CHECK (s.findNote (b)->state == NoteState::Manual && s.findNote (b)->editedPitch == s.findNote (b)->originalCentre && s.findNote (b)->driftScale == 0.75f, "drift on an Auto note makes it Manual at its centre");
 }
 
 static void testConcurrency()
@@ -1286,6 +1616,11 @@ int main (int argc, char** argv)
         testWaveform();
         testAmplitude();
         testV1Load();
+        testSeparation();
+        testDetailEdits();
+        testDetailSerialize();
+        testThroughLine();
+        testMacros();
     }
     testConcurrency();
     if (! tsanOnly) testSpeed();

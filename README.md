@@ -21,6 +21,9 @@ Click **NOTE EDITOR** at the top right.
    - **Double-click** a note to split it, and **MERGE (M)** joins selected notes back together.
    - **RESET (Delete)** hands a note back to the auto-tune.
    - With nothing selected, the buttons act on every note.
+   - **NOTE DETAIL** sets how finely the performance is split into notes. Higher values give every section that sits flat or sharp, and every new syllable, its own note. Your edits are kept when you change it.
+   - **CORRECT PITCH** (Melodyne's macro): set CENTER (how far each note's centre moves onto its scale note) and DRIFT (how much slow wander is removed, vibrato kept), then press APPLY CORRECTION.
+   - The pitch line runs continuously through every note and the transitions between them: white over the steady part of a note, orange where the pitch is moving (scoops, falls, transitions). Where you've edited a note, a faint grey line shows what was originally sung.
 3. **EDITS ON/OFF** lets you A/B your manual edits against plain auto-tune. **NOTE TRANSITION** sets how quickly edited notes glide into their new pitch.
 
 Edits are saved with your DAW project. Corrections are applied live during playback (no audio is rendered or stored), so you can keep changing the auto-tune settings afterwards. Because edits are tied to the song timeline, capture and edit with the plugin on the same track and at the same position you'll play back from.
@@ -31,18 +34,27 @@ Zoom and scroll: use the mouse wheel to scroll pitch, Shift+wheel to scroll time
 
 | Control | What it does |
 |---|---|
-| Key / Scale | 13 scales plus Custom. Click notes in the note strip to make your own scale. |
-| Retune | How fast notes snap to pitch (0 ms is instant). |
+| Key / Scale | 13 scales plus Custom. In the note strip, click a note to turn it **On** or **Remove** it (sung pitch near it is retuned to the next scale note), or right-click / Alt-click to **Bypass** it (sung pitch near it is left as sung). |
+| Input Type | Wide (any range), Soprano, Alto / Tenor, Low Male, Instrument, Bass Instrument. Sets the detection range. Lowest / Highest apply to Wide. |
+| Retune Speed | How fast notes snap to pitch, 0 to 400 ms. 0 ms is the hard robot effect. One-click presets: Robot 0, Fast 10, Medium 40, Natural 100, Slow 250. |
+| Humanize | 0 to 100%. Short notes still snap, but held notes are corrected more slowly and on their centre, so the singer's own drift, vibrato and scoops into notes survive. |
+| Flex-Tune | 0 to 100%. Only corrects when the singer is already near the target note; bends and expressive moves further away pass through. 0 = off. |
+| Natural Vibrato | −12 to +12 dB. Turns the singer's own vibrato down or up around the corrected pitch. |
 | Amount | How far notes are corrected (0 to 100%). |
-| Humanize | Notes already within this many cents of the target are left alone. |
+| Tolerance | Notes whose centre is already within this many cents of the target are left alone. |
+| Scale Detune | ±100 cents. Moves the whole target grid (for a band tuned off A440). |
 | Transpose | Shifts the pitch after correction (±24 semitones). |
-| Keep Formants / Formant | Keeps the singer's character when shifting, or moves the formants on purpose. |
-| Lowest / Highest | Detection range, 20 Hz to 4 kHz, so it covers deep bass up to whistle register. |
-| Sensitivity | How easily quiet or breathy notes get tracked. |
+| Keep Formants / Formant / Throat | Keeps the singer's character when shifting; Formant moves the formants on purpose; Throat (50 to 180%) models a shorter or longer vocal tract. |
+| Tracking | How easily quiet or breathy notes get tracked (Auto-Tune's Tracking). |
 | Voices | Poly mode: the maximum number of simultaneous notes. |
-| MIDI Targets | Play MIDI notes into the plugin and it tunes to exactly those notes (with Any Octave on, to those note names in any octave). |
+| MIDI Targets / Any Octave | Play MIDI notes into the plugin and it tunes to exactly those notes (with Any Octave on, to those note names in any octave). |
+| Learn MIDI | The notes you hold on a MIDI keyboard become the scale. |
+| Create Vibrato | Shape (sine, square, sawtooth), Rate, Depth, Delay, Onset, Variation and Amplitude (tremolo). Added to auto-tuned notes. |
 | A4 Ref | Tuning reference from 415 to 466 Hz. |
 | Mix / Output | Dry/wet blend and output level. |
+| Clip Guard | A peak limiter at −0.3 dBFS on the output, so nothing leaves the plugin clipped. It does nothing below that level. |
+
+Every control is a normal plugin parameter, so it can be automated in your DAW.
 
 The plugin reports its latency to your DAW, so your tracks stay in time.
 

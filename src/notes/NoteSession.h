@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -92,7 +93,31 @@ struct SegmentationConfig
     double driftSmooth = 0.10;     // second low-pass box of the drift curve (s); the first is one
                                    // vibrato period, or driftNoVibrato without vibrato
     double driftNoVibrato = 0.12;
+    // ---- Melodyne-style note separation ---------------------------------------------------
+    // Besides pitch departures (splitSemis), a note is split where
+    //  * its vibrato-free centre moves to another level and stays there: the median of the
+    //    centre curve over a window after the point differs from the median over a window
+    //    before it by >= plateauSemis, both windows are flat (halves agree within 20% of the
+    //    shift) and they skip a guard zone around the point (guard 0.3, windows 0.7 x
+    //    plateauHold, each window at least one vibrato period inside vibrato, which the centre
+    //    curve already cancels). Splits closer than 0.7 x plateauSemis in centre are undone.
+    //  * the amplitude dips (re-articulation / new syllable): a valley of the smoothed level
+    //    (dB) at least ampDipDb below the highest level within ampWindow on BOTH sides. Such
+    //    boundaries are never merged for being at the same pitch.
+    // `detail` scales the thresholds (effectiveConfig()); 0.5 = the values below as written.
+    float detail = 0.5f;           // 0 = coarse (fewer, longer notes) .. 1 = fine (every plateau / syllable)
+    float plateauSemis = 0.30f;    // level shift that starts a new note (semitones)
+    double plateauHold = 0.10;     // ... that must hold this long on both sides (s; guard + window)
+    float ampDipDb = 7.5f;         // amplitude valley depth that starts a new note (dB)
+    double ampWindow = 0.25;       // the peaks around a valley are searched this far on each side (s)
 };
+
+// The thresholds segmentation actually uses at cfg.detail (clamped to 0..1). With
+// g = 0.5 - detail: splitSemis and minNoteLength x 2^(0.6 g), plateauSemis x 2^(2 g),
+// plateauHold x 2^g, ampDipDb x 2^(1.4 g); detail 0.5 returns cfg unchanged.
+//   detail 0: split 0.68 st, min note 74 ms, plateau 0.60 st / 141 ms (barely below a split), dip 12.4 dB
+//   detail 1: split 0.45 st, min note 49 ms, plateau 0.15 st / 71 ms, dip 4.6 dB
+SegmentationConfig effectiveConfig (const SegmentationConfig& cfg);
 
 class NoteSession
 {
@@ -103,6 +128,21 @@ public:
     NoteSession& operator= (const NoteSession&);
 
     const SegmentationConfig& config() const { return cfg_; }
+
+    // ---- note separation detail (Melodyne's "note separation" sensitivity) ------------------
+    // Re-segments all captured material at detail d (clamped to 0..1; no-op if unchanged).
+    // Edits survive by MAJORITY OVERLAP: overlap = number of captured pitch points two notes
+    // share (the same frames of the same pitch track, so it is time overlap within one sung
+    // line, independent of lane numbering). A new note N takes the edit of the edited old note
+    // O (state != Auto, or editedPitch != originalCentre, or a scale != 1) with which it shares
+    // the most points, if they make up at least half of N or at least half of O. N then gets
+    // O's state, modScale and driftScale, and
+    //     N.editedPitch = O.editedPitch + O.driftScale * (N.originalCentre - O.originalCentre)
+    // which makes N sound exactly like O did over the shared part (drift kept: a pitch offset;
+    // drift removed: the same flat target). Ids move the same way (one-to-one, largest overlap
+    // first). User splits/merges are not kept: the boundaries come from the new segmentation.
+    void setDetail (float d);
+    float detail() const { return cfg_.detail; }
 
     // ---- capture ------------------------------------------------------------------------
     // Ingests frames in arrival order. A run of frames replaces every stored frame in the
@@ -129,6 +169,21 @@ public:
     const Note* findNote (uint32_t id) const;
     std::vector<uint32_t> notesInRange (double t0, double t1) const;         // overlapping [t0, t1)
     int numVoices() const;                                                    // 1 + highest lane
+    // Melodyne-style through-line of one lane: the captured pitch (with its amplitude) of all
+    // notes of `voice` in time order, including their transitions, for points with
+    // t0 <= time <= t1. The line breaks only at genuine gaps (no voiced point for more than
+    // gapTolerance, or a jump > linkSemis, i.e. where the pitch track itself ended): a break is
+    // ONE point with midi = NaN (isTrackBreak(), time = middle of the gap, amp 0); start a new
+    // polyline after it. Never starts or ends with a break, never two in a row.
+    void voiceTrack (int voice, double t0, double t1, std::vector<PitchPoint>& out) const;
+    // The same line as it will sound after the edits: each point mapped by its note
+    // (Note::mapPitch; Auto/Bypass = sung). Where two notes join without a break, the
+    // difference of their edit offsets (mapped - sung at the last point of the first / first
+    // point of the second) is faded in smoothstep-shaped over the transition (the non-stable
+    // ends, each side 30..150 ms and at most half the note), half on each side, so the line
+    // stays continuous. (Display only: the realtime override maps per note.)
+    void editedTrack (int voice, double t0, double t1, std::vector<PitchPoint>& out) const;
+    static bool isTrackBreak (const PitchPoint& p) { return p.midi != p.midi; }
     // changes whenever frames, waveform or notes change (cheap repaint check)
     uint64_t revision() const { return revision_; }
 
@@ -153,6 +208,14 @@ public:
     bool setState (uint32_t id, NoteState s);
     bool resetNote (uint32_t id);                       // Auto, edited = centre, scales 1
     void resetAll();
+    // ---- Melodyne macros on a set of notes (unknown ids are skipped; Bypass notes too).
+    // Return the number of notes changed. Both make the notes Manual.
+    // Correct Pitch Centre: p = editedPitch (Manual) or originalCentre (Auto); target =
+    // snap(p) (nearest semitone when snap is empty); editedPitch = p + amount * (target - p),
+    // amount clamped to 0..1 (1 = exactly on the grid, repeated calls converge).
+    int correctPitchCentre (const std::vector<uint32_t>& ids, float amount, const std::function<float (float)>& snap = {});
+    // Correct Pitch Drift: driftScale *= 1 - amount (amount clamped to 0..1; 1 removes the drift).
+    int correctPitchDrift (const std::vector<uint32_t>& ids, float amount);
     // Splits at time (strictly inside, both parts must hold captured points). The left part
     // keeps the id, returns the right part's new id or 0.
     uint32_t split (uint32_t id, double time);
@@ -164,8 +227,9 @@ public:
     void clear();
 
     // ---- persistence --------------------------------------------------------------------
-    std::string serialize() const;                     // versioned compact binary (v2)
-    bool deserialize (const std::string& data);       // v1 or v2; false (session unchanged) on bad data
+    std::string serialize() const;                     // versioned compact binary (v3)
+    bool deserialize (const std::string& data);       // v1, v2 or v3; false (session unchanged) on bad data
+                                                       // (v1/v2 load with the default detail)
 
     // ---- realtime table -----------------------------------------------------------------
     void attachStore (OverrideStore* store) { store_ = store; tableDirty_ = true; }
@@ -193,7 +257,8 @@ private:
     Note* find (uint32_t id);
     void sortNotes();
     void markDirty (double t0, double t1);
-    void resegmentRange (double d0, double d1, bool all);
+    void resegmentRange (double d0, double d1, bool all, bool majorityTransfer = false);
+    void trackImpl (int voice, double t0, double t1, bool edited, std::vector<PitchPoint>& out) const;
     void replaceFrames (const CaptureFrame* f, size_t n, double lo, bool loExclusive);
     uint32_t newId() { return nextId_++; }
 

@@ -19,10 +19,13 @@
 //     - sensitivity (0..1) -> YIN threshold 0.05..0.30 and RMS gate -30..-75 dBFS, with hysteresis
 //       (threshold x1.5 while voiced) and a one-hop hold before declaring "unvoiced".
 //
-//  2. Target: targetMidiFor() (via a small 10-cent note hysteresis so a pitch sitting on the
-//     boundary between two notes does not chatter), then the *correction* (target - detected,
-//     in semitones) is smoothed with retuneCoeff(retuneMs, hopRate). retuneMs = 0 -> coeff 0 ->
-//     instant hard snap. transposeSemis is added afterwards. A voicing gain (attack 3 ms,
+//  2. Correction: polytune::VoiceCorrector (Correction.h, shared with PolyTuner) turns the
+//     detected pitch into a shift in semitones: note centre tracking, target choice
+//     (targetMidiFor + 10-cent note hysteresis), amount / tolerance / flex-tune / humanize /
+//     onset grace, retune smoothing (retuneMs = 0 -> perfectly flat "robot" snap), natural
+//     vibrato scaling, scale detune, created vibrato and its tremolo gain (applied per grain).
+//     Manual overrides use manualRetuneMs and skip all of the above. transposeSemis is added
+//     afterwards. A voicing gain (attack 3 ms,
 //     release 15 ms) fades the total shift to 0 when the signal becomes unvoiced, so the
 //     pitch ratio returns smoothly to 1.
 //     Every analysis frame is stored with a time stamp in a small history, and each synthesis
@@ -39,7 +42,11 @@
 //     The analysis position is kept within one period of the "nominal" position (output time -
 //     latency) by jumping +-P (= repeating / dropping a period, the essence of PSOLA).
 //     Overlap-add uses an accumulated window sum and divides by max(sum, 0.5), which removes
-//     the amplitude ripple of capped windows.
+//     the amplitude ripple of capped windows. Voiced grains have their window-weighted mean
+//     removed (weights = the grain's share of the normalised sum, averaged over recent grains),
+//     otherwise grains cut at arbitrary phases leave a pitch-dependent DC / sub-harmonic
+//     component that costs headroom and adds distortion at high levels. The engine never
+//     clips or limits; takeOutputPeak() reports the output peak.
 //     Unvoiced / silent input: grains are taken from exactly (output time - latency) with a
 //     fixed 5 ms spacing and ratio 1, so the output is bit-for-bit (up to float rounding) the
 //     input delayed by latencySamples(). This is the "dry path" and it is inherently aligned.
@@ -66,9 +73,11 @@
 //  locks, no system calls. getDetected() reads two std::atomic<float> and is GUI-thread safe.
 // =====================================================================================
 
+#include "Correction.h"
 #include "TunerParams.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -125,6 +134,8 @@ public:
         yinC.assign ((size_t) (tauMaxAlloc + 8), 1.0f);
         refX.assign ((size_t) (wRefMax + maxLagFull + 8), 0.0f);
         frames.assign ((size_t) kFrameRing, Frame {});
+        grainW.assign ((size_t) olaSize, 0.0f);
+        grainV.assign ((size_t) olaSize, 0.0f);
 
         designFilter();
         prepared = true;
@@ -145,9 +156,10 @@ public:
         frameCount = 0; lastTc = -1.0e18;
 
         voiced = false; unvoicedRun = 0; period = 0.0; detMidi = 0.0f;
-        corr = 0.0f; vGain = 0.0f; haveNote = false; lastNote = 0;
+        corr = 0.0f; vGain = 0.0f; ampGain = 1.0f; hopsSinceRaw = 1;
+        corrector.reset();
 
-        sPrev = -passPeriod; sNext = 0.0; aPrev = 0.0; prevActive = false;
+        sPrev = -passPeriod; sNext = 0.0; aPrev = 0.0; prevHR = passPeriod; prevActive = false; meanCount = 0;
         nextCreate = std::numeric_limits<int64_t>::min();
 
         detAtomic.store (std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
@@ -163,6 +175,7 @@ public:
 
         cacheParams (params);
         blockStartN = n; // hook times are relative to the first sample of this call
+        float blockPeak = 0.0f;
 
         const int64_t inMask  = inSize - 1;
         const int64_t lpMask  = lpSize - 1;
@@ -205,13 +218,18 @@ public:
             olaBuf[oi] = 0.0f;
             wBuf[oi] = 0.0f;
             data[i] = out;
+            const float ao = std::fabs (out);
+            if (ao > blockPeak) blockPeak = ao;
             ++n;
         }
+        publishPeak (blockPeak);
 
         shiftAtomic.store (lastShift, std::memory_order_relaxed);
     }
 
     int latencySamples() const override { return latency; }
+
+    float takeOutputPeak() noexcept override { return peakAtomic.exchange (0.0f, std::memory_order_relaxed); }
 
     int getDetected (float* detectedMidi, float* targetMidi, int maxCount) const override
     {
@@ -245,10 +263,12 @@ private:
         double tc = 0.0;      // time (input sample index) this analysis describes
         float  period = 0.0f; // full-rate period in samples
         float  shift = 0.0f;  // total pitch shift in semitones
+        float  gain = 1.0f;   // created-vibrato tremolo gain (<= 1)
         bool   active = false;
     };
 
     static constexpr int kFrameRing = 256;
+    static constexpr int kMeanHist = 64;
 
     static int nextPow2 (int v) { int p = 1; while (p < v) p <<= 1; return p; }
 
@@ -276,31 +296,6 @@ private:
         const float fmt = std::isfinite (p.formantShiftSemis) ? std::clamp (p.formantShiftSemis, -24.0f, 24.0f) : 0.0f;
         formantFactor = std::exp2 ((double) fmt / 12.0);
         preserveFormants = p.preserveFormants;
-    }
-
-    // ---------------------------------------------------------------------------------
-    // Target note choice with a small hysteresis around the previously chosen note.
-    float chooseTarget (float det, const TunerParams& p)
-    {
-        float biased = det;
-        if (haveNote)
-            biased = det + std::clamp ((float) lastNote - det, -kNoteHyst, kNoteHyst);
-
-        const float t = targetMidiFor (biased, p);
-        const float amount = std::clamp (p.amount, 0.0f, 1.0f);
-
-        if (! std::isfinite (t) || amount <= 1.0e-4f || t == biased)
-        {
-            haveNote = false;
-            const float t2 = targetMidiFor (det, p);
-            return std::isfinite (t2) ? t2 : det;
-        }
-
-        const int note = (int) std::lround (biased + (t - biased) / amount);
-        haveNote = true;
-        lastNote = note;
-        if (std::abs ((float) note - det) * 100.0f <= p.humanizeCents) return det;
-        return det + amount * ((float) note - det);
     }
 
     // ---------------------------------------------------------------------------------
@@ -417,7 +412,6 @@ private:
             }
         }
 
-        const bool onset = raw && ! voiced;
         if (raw) { voiced = true; unvoicedRun = 0; period = newPeriod; }
         else if (voiced && ++unvoicedRun >= 2) voiced = false;
 
@@ -435,27 +429,24 @@ private:
             {
                 detMidi = hzToMidi ((float) (fs / period), p.referenceA4 > 1.0f ? p.referenceA4 : 440.0f);
                 float tgt = 0.0f;
-                bool manual = false;
-                if (p.hooks != nullptr && p.hooks->overrideTarget (hostTime, detMidi, tgt) && std::isfinite (tgt))
-                    manual = true;            // manual note editor wins: no hysteresis/amount/humanize
-                else
-                    tgt = chooseTarget (detMidi, p);
-                const float want = std::isfinite (tgt) ? tgt - detMidi : 0.0f;
-                const float rtRaw = manual ? p.manualRetuneMs : p.retuneMs;
-                const float rt = std::isfinite (rtRaw) ? rtRaw : 0.0f;
-                const float coeff = retuneCoeff (rt, hopsPerSec);
-                if (onset) corr = (coeff <= 0.0f) ? want : 0.0f;
-                corr = coeff * corr + (1.0f - coeff) * want;
+                const bool manual = p.hooks != nullptr && p.hooks->overrideTarget (hostTime, detMidi, tgt) && std::isfinite (tgt);
+                const CorrectionResult cr = corrector.process (detMidi, hopSec * (float) hopsSinceRaw, p, manual, tgt);
+                corr = cr.shift;
+                ampGain = cr.ampGain;
+                hopsSinceRaw = 0;
             }
             const float att = std::exp (-hopSec / 0.003f);
             vGain = att * vGain + (1.0f - att);
         }
         else
         {
+            if (corrector.isActive()) corrector.noteOff();
+            hopsSinceRaw = 0;   // the next note's first frame counts as one hop
             const float rel = std::exp (-hopSec / 0.015f);
             vGain *= rel;
-            if (vGain < 1.0e-3f) { vGain = 0.0f; haveNote = false; }
+            if (vGain < 1.0e-3f) vGain = 0.0f;
         }
+        if (hopsSinceRaw < 1000) ++hopsSinceRaw;
 
         const bool active = voiced || vGain > 0.0f;
         const float shift = active ? vGain * (corr + transpose) : 0.0f;
@@ -481,6 +472,7 @@ private:
         f.tc = tc;
         f.period = active ? (float) period : (float) passPeriod;
         f.shift = shift;
+        f.gain = active ? 1.0f + vGain * (ampGain - 1.0f) : 1.0f;
         f.active = active && period > 1.0;
         ++frameCount;
 
@@ -560,6 +552,7 @@ private:
         const double t0 = s - (double) latency; // nominal input position for this output time
         const Frame f = lookupFrame (t0);
         const bool active = f.active;
+        const float grainGain = f.gain;
 
         const double P = active ? std::clamp ((double) f.period, 2.0, maxPeriod) : passPeriod;
         const double r = active ? std::clamp (std::exp2 ((double) f.shift / 12.0), 0.25, 4.0) : 1.0;
@@ -598,18 +591,71 @@ private:
         const int64_t j0 = std::max<int64_t> (n, (int64_t) std::ceil (s - hL));
         const int64_t j1 = std::min<int64_t> (n + olaSize - 1, (int64_t) std::floor (s + hR));
         const double piL = 3.14159265358979323846 / hL, piR = 3.14159265358979323846 / hR;
+        // Grains of a shifted voice are cut at arbitrary points of the waveform, so a grain shorter
+        // than ~2 periods has a non-zero (window-weighted) mean; overlap-added at the new spacing these
+        // means become a DC offset of up to 25 % of full scale (pure tone, +7 st) that moves with the
+        // pitch: lost headroom, asymmetric clipping and low-frequency thumps. Remove each voiced
+        // grain's weighted mean (only for whole-period grains, M == 1, so sub-period grains of very low
+        // notes keep their fundamental). The unvoiced dry path stays bit-exact.
+        // The output is sum (w v) / max (sum w, 0.5), so the mean is taken with the effective weight
+        // w / max (w + w_neighbours, 0.5), the neighbours being the previous grain (its right half) and
+        // the next grain (left half = hR in steady state). This also covers pitch-down, where the
+        // windows leave gaps (sum w < 1) and the normalisation reshapes each grain.
+        // For sub-period grains (M > 1, very low notes) the grain means carry the fundamental itself,
+        // so only their average over the last M grains (one output period = the true DC) is removed.
+        // Unvoiced grains are exact copies (bit-exact dry path) unless a formant shift resamples them;
+        // then their means are removed as a running average over 8 grains (40 ms: a ~25 Hz DC blocker).
+        const bool removeMean = active || g != 1.0;
+        const double dl = s - sPrev;
+        const double piPrev = 3.14159265358979323846 / prevHR;
+        double sw = 0.0, swv = 0.0;
         for (int64_t j = j0; j <= j1; ++j)
         {
             const double u = (double) j - s;
             const double w = 0.5 + 0.5 * std::cos (u < 0.0 ? u * piL : u * piR);
-            if (w <= 0.0) continue;
+            const size_t gi = (size_t) (j - j0);
+            if (gi >= grainW.size()) break;
+            if (w <= 0.0) { grainW[gi] = 0.0f; grainV[gi] = 0.0f; continue; }
             const float v = readIn (a + u * g);
+            grainW[gi] = (float) w; grainV[gi] = v;
+            if (removeMean)
+            {
+                double wn = 0.0;
+                const double ul = u + dl;            // offset from the previous grain's centre
+                if (ul >= 0.0 && ul < prevHR) wn += 0.5 + 0.5 * std::cos (ul * piPrev);
+                const double ur = u - ds;            // offset from the next grain's centre
+                if (ur <= 0.0 && ur > -hR) wn += 0.5 + 0.5 * std::cos (ur * piR);
+                const double den = w + wn;
+                const double e = w / (den > 0.5 ? den : 0.5);
+                sw += e; swv += e * (double) v;
+            }
+        }
+        float mean = 0.0f;
+        if (removeMean && sw > 0.0)
+        {
+            const float gm = (float) (swv / sw);
+            if (active != prevActive) meanCount = 0;
+            meanHist[(size_t) (meanCount & (kMeanHist - 1))] = gm;
+            ++meanCount;
+            const int kWant = active ? M : 8;
+            const int k = kWant < kMeanHist ? kWant : kMeanHist;
+            const int use = meanCount < k ? meanCount : k;
+            float acc = 0.0f;
+            for (int q = 0; q < use; ++q) acc += meanHist[(size_t) ((meanCount - 1 - q) & (kMeanHist - 1))];
+            mean = acc / (float) use;
+        }
+        for (int64_t j = j0; j <= j1 && (j - j0) < (int64_t) grainW.size(); ++j)
+        {
+            const size_t gi = (size_t) (j - j0);
+            const float w = grainW[gi];
+            if (w <= 0.0f) continue;
             const size_t oi = (size_t) (j & olaMask);
-            olaBuf[oi] += (float) w * v;
-            wBuf[oi]   += (float) w;
+            olaBuf[oi] += w * (grainV[gi] - mean) * grainGain;
+            wBuf[oi]   += w;
         }
 
         aPrev = a;
+        prevHR = hR;
         prevActive = active;
         sPrev = s;
         sNext = s + ds;
@@ -625,7 +671,7 @@ private:
     int tauMaxAlloc = 0, wMaxDec = 0, wRefMin = 0, wRefMax = 0, lastWr = 256;
 
     int inSize = 0, olaSize = 0, lpSize = 0, decSize = 0;
-    std::vector<float> inBuf, olaBuf, wBuf, lpBuf, decBuf, yinX, yinD, yinC, refX;
+    std::vector<float> inBuf, olaBuf, wBuf, lpBuf, decBuf, yinX, yinD, yinC, refX, grainW, grainV;
     std::vector<Frame> frames;
     std::array<Biquad, 4> biq {};
 
@@ -637,20 +683,29 @@ private:
     bool voiced = false;
     int unvoicedRun = 0;
     double period = 0.0;
-    float detMidi = 0.0f, corr = 0.0f, vGain = 0.0f, lastShift = 0.0f;
-    bool haveNote = false;
-    int lastNote = 0;
+    float detMidi = 0.0f, corr = 0.0f, vGain = 0.0f, lastShift = 0.0f, ampGain = 1.0f;
+    int hopsSinceRaw = 1;
+    VoiceCorrector corrector { kNoteHyst, 1u };
 
     // synthesis state
-    double sPrev = 0.0, sNext = 0.0, aPrev = 0.0;
+    double sPrev = 0.0, sNext = 0.0, aPrev = 0.0, prevHR = 1.0;
     bool prevActive = false;
     int64_t nextCreate = 0;
+    std::array<float, kMeanHist> meanHist {};
+    int meanCount = 0;
     double formantFactor = 1.0;
     bool preserveFormants = true;
 
     std::atomic<float> detAtomic { std::numeric_limits<float>::quiet_NaN() };
     std::atomic<float> tgtAtomic { std::numeric_limits<float>::quiet_NaN() };
     std::atomic<float> shiftAtomic { 0.0f };
+    std::atomic<float> peakAtomic { 0.0f };
+
+    void publishPeak (float pk) noexcept
+    {
+        float cur = peakAtomic.load (std::memory_order_relaxed);
+        while (pk > cur && ! peakAtomic.compare_exchange_weak (cur, pk, std::memory_order_relaxed)) {}
+    }
 };
 
 } // namespace polytune

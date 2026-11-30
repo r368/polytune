@@ -36,6 +36,8 @@ public:
     void selectAll();
     void clearAll();
     void zoomToFit();
+    void setDetail (float detail01);                                   // re-split notes, edits kept
+    void correctPitchMacro (float centreAmount, float driftAmount);    // Melodyne "Correct Pitch"
 
     Tool tool = Tool::Main;
     bool snapToScale = true;
@@ -58,6 +60,8 @@ private:
     float snapPitch (float midi) const;
     void showMenu();
     void paintNote (juce::Graphics&, const polytune::notes::Note&, bool soloVoice, float waveNorm);
+    void paintThroughLines (juce::Graphics&, const polytune::notes::NoteSession&, double t0, double t1);
+    std::vector<polytune::notes::PitchPoint> trackScratch, editedScratch;
     juce::String describe (const polytune::notes::Note&) const;
     template <typename Fn> void editSelection (Fn&& fn);
 
@@ -100,9 +104,9 @@ private:
                      toolMain { "MAIN" }, toolCenter { "PITCH CENTER" }, toolMod { "MODULATION" },
                      toolDrift { "DRIFT" }, toolSplit { "SPLIT" },
                      centerBtn { "CENTER NOTES" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
-                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" };
-    juce::Slider modSlider, driftSlider, transitionSlider;
-    juce::Label modLabel, driftLabel, transitionLabel, info, hint;
+                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" }, correctBtn { "APPLY CORRECTION" };
+    juce::Slider modSlider, driftSlider, transitionSlider, detailSlider, corrCentreSlider, corrDriftSlider;
+    juce::Label modLabel, driftLabel, transitionLabel, info, hint, detailLabel, corrCentreLabel, corrDriftLabel;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transitionAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> editsAtt;
 };

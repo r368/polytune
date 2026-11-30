@@ -24,6 +24,19 @@ add_test(NAME mono COMMAND test_mono)
 add_executable(test_poly poly/test_poly.cpp)
 add_test(NAME poly COMMAND test_poly ${OUT})
 
+add_executable(test_mono_controls mono/test_mono_controls.cpp)
+add_test(NAME mono_controls COMMAND test_mono_controls)
+
+add_executable(test_poly_controls poly/test_poly_controls.cpp)
+add_test(NAME poly_controls COMMAND test_poly_controls)
+
+# VoiceCorrector unit tests and level / distortion tests (both engines)
+add_executable(test_corrector correction/test_corrector.cpp)
+add_test(NAME corrector COMMAND test_corrector)
+
+add_executable(test_level correction/test_level.cpp)
+add_test(NAME level COMMAND test_level)
+
 add_executable(test_notes notes/test_notes.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/notes/NoteSession.cpp)
 target_link_libraries(test_notes PRIVATE Threads::Threads)
 add_test(NAME notes COMMAND test_notes)

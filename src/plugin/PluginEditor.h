@@ -30,7 +30,7 @@ private:
 };
 
 // 12-note strip: shows which notes are allowed; clicking a note switches to a custom scale.
-class NoteStrip : public juce::Component, private juce::Timer
+class NoteStrip : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
 {
 public:
     explicit NoteStrip (PolyTuneProcessor& p);
@@ -68,13 +68,25 @@ private:
 
     PolyTuneProcessor& proc;
     PolyTuneLookAndFeel lnf;
+    juce::TooltipWindow tooltips { this, 600 };
 
-    juce::ComboBox modeBox, keyBox, scaleBox, qualityBox;
-    std::unique_ptr<ComboAttachment> modeAtt, keyAtt, scaleAtt, qualityAtt;
+    juce::ComboBox modeBox, keyBox, scaleBox, qualityBox, inputTypeBox, vibShapeBox;
+    std::unique_ptr<ComboAttachment> modeAtt, keyAtt, scaleAtt, qualityAtt, inputTypeAtt, vibShapeAtt;
+    juce::Label vibShapeLabel;
 
-    Knob retune, amount, humanize, transpose, formantShift, sensitivity, lowHz, highHz, voices, a4, mix, output;
-    juce::ToggleButton formantBtn, midiBtn, anyOctaveBtn;
-    std::unique_ptr<ButtonAttachment> formantAtt, midiAtt, anyOctaveAtt;
+    Knob retune, humanize, flexTune, naturalVibrato, amount, tolerance, scaleDetune, transpose,
+         formantShift, throat, sensitivity, lowHz, highHz, voices, a4, mix, output,
+         vibRate, vibDepth, vibDelay, vibOnset, vibVariation, vibAmp;
+    juce::ToggleButton formantBtn, midiBtn, anyOctaveBtn, clipGuardBtn, learnBtn;
+    std::unique_ptr<ButtonAttachment> formantAtt, midiAtt, anyOctaveAtt, clipGuardAtt, learnAtt;
+
+    // Retune speed presets (one click sets the Retune Speed parameter).
+    struct SpeedPreset { const char* name; float ms; };
+    static constexpr int kNumSpeedPresets = 5;
+    std::array<juce::TextButton, kNumSpeedPresets> speedButtons;
+    void refreshSpeedButtons();
+    std::vector<Knob*> allKnobs();
+    juce::Rectangle<int> rowArea[3];
 
     PitchDisplay display;
     NoteStrip noteStrip;
@@ -82,6 +94,8 @@ private:
     juce::TextButton autoTab { "AUTO-TUNE" }, notesTab { "NOTE EDITOR" };
     void showNotes (bool);
     bool notesVisible = false;
+
+    struct SpeedTimer : juce::Timer { std::function<void()> fn; void timerCallback() override { fn(); } } speedTimer;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PolyTuneEditor)
 };

@@ -132,6 +132,37 @@ void PianoRoll::transposeSelection (float semis)
     });
 }
 
+void PianoRoll::setDetail (float d)
+{
+    {
+        std::lock_guard<std::mutex> lock (proc.sessionMutex);
+        auto& s = proc.noteHooks.session();
+        s.setDetail (d);
+        s.publish();
+        // Drop selected ids that no longer exist after re-segmentation.
+        for (auto it = selection.begin(); it != selection.end();)
+            it = s.findNote (*it) == nullptr ? selection.erase (it) : std::next (it);
+    }
+    repaint();
+    if (onSelectionChanged) onSelectionChanged();
+}
+
+void PianoRoll::correctPitchMacro (float centreAmount, float driftAmount)
+{
+    {
+        std::lock_guard<std::mutex> lock (proc.sessionMutex);
+        auto& s = proc.noteHooks.session();
+        std::vector<uint32_t> ids (selection.begin(), selection.end());
+        if (ids.empty())
+            for (auto& n : s.notes()) ids.push_back (n.id);   // nothing selected = act on everything
+        if (centreAmount > 0.0f) s.correctPitchCentre (ids, centreAmount, [this] (float m) { return snapPitch (m); });
+        if (driftAmount > 0.0f)  s.correctPitchDrift (ids, driftAmount);
+        s.publish();
+    }
+    repaint();
+    if (onSelectionChanged) onSelectionChanged();
+}
+
 void PianoRoll::centerSelection()
 {
     editSelection ([this] (auto& s, const Note& n) { s.setEditedPitch (n.id, snapPitch (n.originalCentre)); });
@@ -346,47 +377,6 @@ void PianoRoll::paintNote (juce::Graphics& g, const Note& n, bool soloVoice, flo
     g.fillRect (juce::Rectangle<float> (sx0 - 1.0f, yc - 4.0f, 2.0f, 8.0f));
     g.fillRect (juce::Rectangle<float> (sx1 - 1.0f, yc - 4.0f, 2.0f, 8.0f));
 
-    // ---- Pitch curve: every deviation (scoops, falls, vibrato, drift) ------------------------
-    if (n.curve.size() > 1)
-    {
-        juce::Path main, dev, orig;
-        bool inMain = false, inDev = false, origStarted = false;
-        juce::Point<float> prev;
-        for (size_t i = 0; i < n.curve.size(); ++i)
-        {
-            const auto& pt = n.curve[i];
-            const float x = xForTime (pt.time);
-            const float shown = n.state == NoteState::Manual ? n.mapPitch (pt.time, pt.midi) : pt.midi;
-            const juce::Point<float> p (x, yForMidi (shown));
-            const bool stable = pt.time >= n.stableStart && pt.time <= n.stableEnd;
-
-            if (n.state == NoteState::Manual)
-            {
-                const float yo = yForMidi (pt.midi);
-                if (! origStarted) { orig.startNewSubPath (x, yo); origStarted = true; } else orig.lineTo (x, yo);
-            }
-            auto& path = stable ? main : dev;
-            bool& started = stable ? inMain : inDev;
-            bool& other = stable ? inDev : inMain;
-            if (! started) { path.startNewSubPath (i > 0 ? prev : p); started = true; }
-            path.lineTo (p);
-            other = false;
-            prev = p;
-        }
-        if (! orig.isEmpty())
-        {
-            g.setColour (colours::text.withAlpha (0.22f));
-            g.strokePath (orig, juce::PathStrokeType (1.0f));
-        }
-        g.setColour (colours::bg.withAlpha (0.55f));
-        g.strokePath (main, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.strokePath (dev, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setColour (colours::text);
-        g.strokePath (main, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setColour (colours::accent2.brighter (0.3f));
-        g.strokePath (dev, juce::PathStrokeType (1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    }
-
     // ---- Label -----------------------------------------------------------------------------
     if (x1 - x0 > 44.0f && pxPerSemi >= 9.0f)
     {
@@ -397,6 +387,74 @@ void PianoRoll::paintNote (juce::Graphics& g, const Note& n, bool soloVoice, flo
         g.setColour (colours::text.withAlpha (0.85f));
         g.drawText (label, juce::Rectangle<float> (x0 + 2.0f, yc - maxHalf - 13.0f, juce::jmax (60.0f, x1 - x0), 12.0f),
                     juce::Justification::centredLeft, false);
+    }
+}
+
+// Melodyne-style pitch trace: ONE continuous line per voice that runs through every note and
+// the transitions between them (it only breaks where the singing actually stops).
+//  - white over the stable "main" part of each note,
+//  - thicker orange where the pitch is moving: scoops, falls and note-to-note transitions,
+//  - a faint grey ghost of what was sung wherever an edit has moved the line.
+void PianoRoll::paintThroughLines (juce::Graphics& g, const polytune::notes::NoteSession& s, double t0, double t1)
+{
+    const double pad = 0.25;
+    for (int v = 0; v < s.numVoices(); ++v)
+    {
+        s.voiceTrack (v, t0 - pad, t1 + pad, trackScratch);
+        s.editedTrack (v, t0 - pad, t1 + pad, editedScratch);
+        if (editedScratch.size() < 2) continue;
+
+        // Notes of this voice, in time order, to classify points as stable or moving.
+        std::vector<const Note*> vn;
+        for (const auto& n : s.notes()) if (n.voice == v && n.end >= t0 - pad && n.start <= t1 + pad) vn.push_back (&n);
+        std::sort (vn.begin(), vn.end(), [] (const Note* a, const Note* b) { return a->start < b->start; });
+
+        juce::Path ghost, stable, moving;
+        bool ghostDown = false, edited = false;
+        for (size_t i = 0; i < trackScratch.size(); ++i)
+        {
+            const auto& pt = trackScratch[i];
+            if (polytune::notes::NoteSession::isTrackBreak (pt)) { ghostDown = false; continue; }
+            const juce::Point<float> p (xForTime (pt.time), yForMidi (pt.midi));
+            if (! ghostDown) ghost.startNewSubPath (p); else ghost.lineTo (p);
+            ghostDown = true;
+        }
+
+        size_t ni = 0;
+        int prevKind = -1;           // 0 stable, 1 moving, -1 pen up
+        juce::Point<float> prev;
+        for (size_t i = 0; i < editedScratch.size(); ++i)
+        {
+            const auto& pt = editedScratch[i];
+            if (polytune::notes::NoteSession::isTrackBreak (pt)) { prevKind = -1; continue; }
+            while (ni < vn.size() && vn[ni]->end < pt.time) ++ni;
+            const Note* n = (ni < vn.size() && vn[ni]->start <= pt.time) ? vn[ni] : nullptr;
+            const bool st = n != nullptr && pt.time >= n->stableStart && pt.time <= n->stableEnd;
+            if (n != nullptr && n->state == NoteState::Manual) edited = true;
+
+            const juce::Point<float> p (xForTime (pt.time), yForMidi (pt.midi));
+            const int kind = st ? 0 : 1;
+            auto& path = st ? stable : moving;
+            if (prevKind != kind) path.startNewSubPath (prevKind >= 0 ? prev : p);
+            path.lineTo (p);
+            prevKind = kind;
+            prev = p;
+        }
+
+        if (edited)
+        {
+            g.setColour (colours::text.withAlpha (0.2f));
+            g.strokePath (ghost, juce::PathStrokeType (1.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        const auto rs = juce::PathStrokeType::rounded;
+        const auto cj = juce::PathStrokeType::curved;
+        g.setColour (colours::bg.withAlpha (0.6f));
+        g.strokePath (stable, juce::PathStrokeType (3.2f, cj, rs));
+        g.strokePath (moving, juce::PathStrokeType (4.2f, cj, rs));
+        g.setColour (juce::Colour (0xffff9a3c));            // Melodyne-like orange for transitions / deviations
+        g.strokePath (moving, juce::PathStrokeType (2.2f, cj, rs));
+        g.setColour (colours::text);
+        g.strokePath (stable, juce::PathStrokeType (1.4f, cj, rs));
     }
 }
 
@@ -500,6 +558,8 @@ void PianoRoll::paint (juce::Graphics& g)
         for (const auto& n : s.notes())   // selected notes on top
             if (n.end >= viewStart && n.start <= tEnd && selection.count (n.id) > 0)
                 paintNote (g, n, solo, norm);
+
+        paintThroughLines (g, s, viewStart, tEnd);
     }
 
     const float px = xForTime (proc.playheadSeconds.load());
@@ -857,12 +917,46 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     addAndMakeVisible (info);
     roll.onInfo = [this] (const juce::String& s) { info.setText (s, juce::dontSendNotification); };
 
-    hint.setText ("Solid line = pitch center (stable part).  White curve = sung pitch, pink = scoops/falls.  "
+    hint.setText ("Bar = pitch center.  White line = sung pitch over the steady part, orange = scoops, falls and transitions.  "
                   "Drag to move (Alt = fine), double-click to center.  1-5 = tools.  Nothing selected = buttons act on all notes.",
                   juce::dontSendNotification);
     hint.setFont (juce::FontOptions (11.0f));
     hint.setColour (juce::Label::textColourId, colours::dim);
     addAndMakeVisible (hint);
+
+    // Note detail (how finely the performance is split into notes) and the Correct Pitch macro.
+    for (auto* sl : { &detailSlider, &corrCentreSlider, &corrDriftSlider })
+    {
+        sl->setSliderStyle (juce::Slider::LinearHorizontal);
+        sl->setRange (0.0, 100.0, 1.0);
+        sl->setTextValueSuffix (" %");
+        sl->setTextBoxStyle (juce::Slider::TextBoxRight, false, 54, 18);
+        sl->setColour (juce::Slider::trackColourId, colours::accent);
+        addAndMakeVisible (*sl);
+    }
+    {
+        std::lock_guard<std::mutex> lock (proc.sessionMutex);
+        detailSlider.setValue (proc.noteHooks.session().detail() * 100.0, juce::dontSendNotification);
+    }
+    detailSlider.setDoubleClickReturnValue (true, 50.0);
+    detailSlider.setTooltip ("Note detail: higher splits every flat, sharp or re-sung section into its own note. Your edits are kept.");
+    auto applyDetail = [this] { roll.setDetail ((float) detailSlider.getValue() * 0.01f); };
+    detailSlider.onDragEnd = applyDetail;
+    detailSlider.onValueChange = [this, applyDetail] { if (! detailSlider.isMouseButtonDown()) applyDetail(); };
+    corrCentreSlider.setValue (100.0, juce::dontSendNotification);
+    corrDriftSlider.setValue (0.0, juce::dontSendNotification);
+    corrCentreSlider.setTooltip ("Correct Pitch: how far each note's center moves onto its scale note");
+    corrDriftSlider.setTooltip ("Correct Pitch: how much slow drift is removed (vibrato is kept)");
+    style (correctBtn, false);
+    correctBtn.onClick = [this] { roll.correctPitchMacro ((float) corrCentreSlider.getValue() * 0.01f, (float) corrDriftSlider.getValue() * 0.01f); };
+    detailLabel.setText ("NOTE DETAIL", juce::dontSendNotification);
+    corrCentreLabel.setText ("CORRECT PITCH  CENTER", juce::dontSendNotification);
+    corrDriftLabel.setText ("DRIFT", juce::dontSendNotification);
+    for (auto* l : { &detailLabel, &corrCentreLabel, &corrDriftLabel })
+    {
+        l->setFont (juce::FontOptions (11.0f, juce::Font::bold));
+        addAndMakeVisible (*l);
+    }
 
     roll.onSelectionChanged = [this]
     {
@@ -889,6 +983,7 @@ void NoteEditorPanel::resized()
     auto area = getLocalBounds();
     auto row1 = area.removeFromTop (34).reduced (0, 3);
     auto row2 = area.removeFromTop (32).reduced (0, 3);
+    auto row3 = area.removeFromTop (30).reduced (0, 3);
     auto status = area.removeFromBottom (20);
     hint.setBounds (status);
     info.setBounds (area.removeFromBottom (22));
@@ -918,6 +1013,17 @@ void NoteEditorPanel::resized()
     modLabel.setBounds (c1.removeFromLeft (84));        modSlider.setBounds (c1.reduced (2, 0));
     driftLabel.setBounds (c2.removeFromLeft (44));      driftSlider.setBounds (c2.reduced (2, 0));
     transitionLabel.setBounds (c3.removeFromLeft (80)); transitionSlider.setBounds (c3.reduced (2, 0));
+
+    {
+        const int w3 = row3.getWidth();
+        auto d = row3.removeFromLeft (w3 * 30 / 100);
+        detailLabel.setBounds (d.removeFromLeft (96)); detailSlider.setBounds (d.reduced (2, 0));
+        row3.removeFromLeft (16);
+        correctBtn.setBounds (row3.removeFromRight (150).reduced (3, 0));
+        auto c = row3.removeFromLeft (row3.getWidth() * 58 / 100);
+        corrCentreLabel.setBounds (c.removeFromLeft (164)); corrCentreSlider.setBounds (c.reduced (2, 0));
+        corrDriftLabel.setBounds (row3.removeFromLeft (44)); corrDriftSlider.setBounds (row3.reduced (2, 0));
+    }
 
     roll.setBounds (area.reduced (0, 4));
 }

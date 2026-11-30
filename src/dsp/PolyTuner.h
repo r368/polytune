@@ -6,9 +6,14 @@
 //   * spectral peak picking + region-of-influence segmentation (Laroche & Dolson)
 //   * iterative harmonic-sum multi-pitch estimation (up to TunerParams::maxVoices)
 //   * frame-to-frame voice tracking with birth/death hysteresis
-//   * per-voice correction (targetMidiFor + retune smoothing), every partial of a voice is
-//     moved by the same ratio, with identity phase locking around each peak
-//   * optional formant preservation / formant shift from a cepstral spectral envelope
+//   * per-voice correction via polytune::VoiceCorrector (Correction.h, shared with MonoTuner);
+//     every partial of a voice is moved by the same ratio with an integer-bin region shift,
+//     shape-invariant phases (input phase + harmonic number x accumulated voice phase offset)
+//     and a phase reset at spectral-flux onsets, so transients keep their shape
+//   * optional formant preservation / formant shift from a peak-hull + cepstral spectral
+//     envelope (level-relative floor, 40 ms temporal smoothing restarted at onsets), applied
+//     as one gain per spectral peak, with per-voice loudness normalisation
+//   * no clipping / limiting; takeOutputPeak() reports the output peak
 //
 // Real-time safe: all buffers are allocated in prepare(); process() does no allocation,
 // takes no locks, and works sample by sample internally, so the output is identical for
@@ -16,6 +21,7 @@
 //
 // Plain C++17, no dependencies besides TunerParams.h and FFT.h.
 
+#include "Correction.h"
 #include "FFT.h"
 #include "TunerParams.h"
 
@@ -88,7 +94,7 @@ public:
         outReady_.assign ((size_t) hop_, 0.0f);
 
         re_.assign (h, 0.0f); im_.assign (h, 0.0f);
-        mag_.assign (h, 0.0f); phase_.assign (h, 0.0f); prevPhase_.assign (h, 0.0f);
+        mag_.assign (h, 0.0f); prevMag_.assign (h, 0.0f); phase_.assign (h, 0.0f); prevPhase_.assign (h, 0.0f);
         adv_.assign (h, 0.0f); instBin_.assign (h, 0.0f);
         outRe_.assign (h, 0.0f); outIm_.assign (h, 0.0f); prevSyn_.assign (h, 0.0f);
         logEnv_.assign (h, 0.0f); cepRe_.assign (h, 0.0f); cepIm_.assign (h, 0.0f);
@@ -98,6 +104,8 @@ public:
         elig_.assign ((size_t) H_ + 8, 0);
         eligF_.assign ((size_t) H_ + 8, 0.0f);
         eligUsed_.assign ((size_t) H_ + 8, 0);
+        peakGain_.assign ((size_t) H_ + 8, 1.0f);
+        hull_.assign ((size_t) H_ + 8, 0);
         detHits_.assign ((size_t) kMaxVoices * 512, 0);
 
         reset();
@@ -109,9 +117,13 @@ public:
         std::fill (ola_.begin(), ola_.end(), 0.0f);
         std::fill (outReady_.begin(), outReady_.end(), 0.0f);
         std::fill (prevPhase_.begin(), prevPhase_.end(), 0.0f);
+        std::fill (prevMag_.begin(), prevMag_.end(), 0.0f);
         std::fill (prevSyn_.begin(), prevSyn_.end(), 0.0f);
         inPos_ = 0; hopCount_ = 0; readPos_ = 0;
         for (auto& v : voices_) v = Voice {};
+        otherNorm_ = 1.0f; envValid_ = false;
+        for (auto& b : normLive_) b = false;
+        onset_ = false; prevEnergy_ = 0.0;
         guiCount_.store (0, std::memory_order_relaxed);
         for (int i = 0; i < kMaxVoices; ++i)
         {
@@ -124,6 +136,7 @@ public:
     {
         if (N_ == 0 || data == nullptr) return;
         DenormalGuard guard;
+        float blockPeak = 0.0f;
         for (int i = 0; i < numSamples; ++i)
         {
             float x = data[i];
@@ -140,10 +153,16 @@ public:
                 readPos_ = 0;
             }
             data[i] = outReady_[(size_t) readPos_++];
+            const float ao = std::fabs (data[i]);
+            if (ao > blockPeak) blockPeak = ao;
         }
+        float cur = peakAtomic_.load (std::memory_order_relaxed);
+        while (blockPeak > cur && ! peakAtomic_.compare_exchange_weak (cur, blockPeak, std::memory_order_relaxed)) {}
     }
 
     int latencySamples() const override { return N_ > 0 ? N_ - 1 : latencyFor (44100.0, quality_); }
+
+    float takeOutputPeak() noexcept override { return peakAtomic_.exchange (0.0f, std::memory_order_relaxed); }
 
     int getDetected (float* detectedMidi, float* targetMidi, int maxCount) const override
     {
@@ -189,9 +208,13 @@ private:
         float f0 = 0.0f, midi = 0.0f;   // latest raw estimate / median-of-3 pitch used for correction
         float hist[3] {};
         float corr = 0.0f;       // smoothed correction in semitones
-        float lastTarget = 0.0f; // last raw target (for hysteresis)
-        bool hasTarget = false;
+        float target = 0.0f;     // corrected pitch (GUI)
+        int sinceSeen = 1;       // frames since the corrector last ran
+        VoiceCorrector corrector { 0.08f, 1u };
         float ratio = 1.0f;
+        float fmtNorm = 1.0f;    // smoothed per-voice loudness match of the formant correction
+        float ampGain = 1.0f;    // created-vibrato tremolo gain for this voice
+        float dphi = 0.0f;       // accumulated output - input phase of the fundamental (wrapped)
     };
 
     struct Detection
@@ -246,6 +269,25 @@ private:
             maxMag = std::max (maxMag, m);
         }
 
+        frameMaxMag_ = maxMag;
+        // Onset detection (level-independent spectral flux): new energy in this frame relative to the
+        // frame's total. On an onset the shifted partials take the analysis phases (phase reset)
+        // instead of the propagated ones, so a transient keeps its shape and position (without it a
+        // pluck or consonant smeared into pre-echo and its peak grew by up to +2.5 dB).
+        {
+            double e = 0.0, fl = 0.0;
+            for (int k = 0; k <= H; ++k)
+            {
+                const float m = mag_[(size_t) k], d = m - prevMag_[(size_t) k];
+                e += (double) m * m;
+                if (d > 0.0f) fl += (double) d * d;
+                prevMag_[(size_t) k] = m;
+            }
+            // >= 12 % new energy and >= +1 dB total energy within one hop (a +-100 cent 6.5 Hz vibrato
+            // reaches 9 % / +0.6 dB, a re-plucked string 17 % / +2.7 dB)
+            onset_ = e > 0.0 && fl > 0.12 * e && e > 1.25 * prevEnergy_;
+            prevEnergy_ = e;
+        }
         const float ampScale = 4.0f / (float) N;
         const float silentFloor = 1.0e-7f; // ~ -140 dBFS
         int nPeaks = 0;
@@ -276,6 +318,7 @@ private:
         // ---- ratios + partial assignment --------------------------------------------
         const float baseRatio = (p.transposeSemis == 0.0f) ? 1.0f : std::exp2 (p.transposeSemis / 12.0f);
         assignPartials (nPeaks);
+        const int nRealPeaks = nPeaks;
         nPeaks = splitRegions (nPeaks);
 
         float fHigh = 0.0f;
@@ -291,7 +334,8 @@ private:
         // ---- spectral envelope (formants) -------------------------------------------
         const float phi = (p.formantShiftSemis == 0.0f) ? 1.0f : std::exp2 (p.formantShiftSemis / 12.0f);
         const bool needEnv = nPeaks > 0 && ((p.preserveFormants && anyShift) || phi != 1.0f);
-        if (needEnv) computeEnvelope (fHigh);
+        if (needEnv) computeEnvelope (fHigh, nRealPeaks);
+        else envValid_ = false;
         envMode_ = needEnv ? (p.preserveFormants ? 1 : 2) : 0;
         invPhi_ = 1.0f / phi;
 
@@ -304,11 +348,44 @@ private:
         }
         else
         {
+            // Formant correction gain per peak, then a per-voice loudness match: the envelope
+            // correction redistributes a voice's energy over its partials but must not change how
+            // loud the voice is (pitch-down with preserved formants packs more partials under the
+            // envelope, formant shifts move partials into envelope peaks: up to +6 dB before).
+            float ein[kMaxVoices + 1] {}, eout[kMaxVoices + 1] {};
             for (int pk = 0; pk < nPeaks; ++pk)
             {
                 const Peak& P = peaks_[(size_t) pk];
                 const float r = P.voice >= 0 ? voices_[(size_t) P.voice].ratio : baseRatio;
-                synthRegion (P, r);
+                float g = 1.0f;
+                if (envMode_ != 0) g = envGain (P.freqBin * r, P.freqBin);
+                peakGain_[(size_t) pk] = g;
+                const int slot = P.voice >= 0 ? P.voice : kMaxVoices;
+                const float a = mag_[(size_t) P.bin];
+                ein[slot] += a * a; eout[slot] += a * a * g * g;
+            }
+            const float nc = std::exp (-1.0f / (0.02f * frameRate_));
+            float vg[kMaxVoices + 1];
+            for (int v = 0; v <= kMaxVoices; ++v)
+            {
+                float& nrm = v < kMaxVoices ? voices_[(size_t) v].fmtNorm : otherNorm_;
+                if (envMode_ != 0 && ein[v] > 0.0f && eout[v] > 0.0f)
+                {
+                    float t = std::sqrt (ein[v] / eout[v]);
+                    if (t < 0.25f) t = 0.25f;
+                    if (t > 4.0f) t = 4.0f;
+                    // a voice that had no partials last frame starts at its target (no lag at onsets)
+                    nrm = normLive_[v] ? nc * nrm + (1.0f - nc) * t : t;
+                    normLive_[v] = true;
+                }
+                else { if (envMode_ == 0) nrm = 1.0f; normLive_[v] = false; }
+                vg[v] = nrm * (v < kMaxVoices ? voices_[(size_t) v].ampGain : 1.0f);
+            }
+            for (int pk = 0; pk < nPeaks; ++pk)
+            {
+                const Peak& P = peaks_[(size_t) pk];
+                const float r = P.voice >= 0 ? voices_[(size_t) P.voice].ratio : baseRatio;
+                synthRegion (P, r, peakGain_[(size_t) pk] * vg[P.voice >= 0 ? P.voice : kMaxVoices], P.voice >= 0 ? &voices_[(size_t) P.voice] : nullptr);
             }
         }
         outIm_[0] = 0.0f; outIm_[(size_t) H] = 0.0f;
@@ -764,7 +841,12 @@ private:
             V.seen = true; V.miss = 0; ++V.age;
             V.f0 = det_[(size_t) bdI].f0;
             V.hist[0] = V.hist[1]; V.hist[1] = V.hist[2]; V.hist[2] = hzToMidi (V.f0, p.referenceA4);
-            V.midi = std::max (std::min (V.hist[0], V.hist[1]), std::min (std::max (V.hist[0], V.hist[1]), V.hist[2]));
+            {
+                // median of 3 only as an outlier guard: the median lags one frame, which left
+                // ~+-9 c of a 5.5 Hz vibrato in robot mode
+                const float med = std::max (std::min (V.hist[0], V.hist[1]), std::min (std::max (V.hist[0], V.hist[1]), V.hist[2]));
+                V.midi = std::fabs (V.hist[2] - med) < 0.25f ? V.hist[2] : med;
+            }
             if (V.age >= 3) V.confirmed = true;
             det_[(size_t) bdI].voice = bv;
         }
@@ -795,48 +877,31 @@ private:
         if (alive > maxV + 2)
             for (auto& V : voices_) if (V.active && ! V.seen && alive > maxV + 2) { V = Voice {}; --alive; }
 
-        // corrections
-        const float autoCoeff = retuneCoeff (p.retuneMs, frameRate_);
-        const float manualCoeff = retuneCoeff (p.manualRetuneMs, frameRate_);
-        const float base = p.transposeSemis;
-        for (auto& V : voices_)
+        // corrections (polytune::VoiceCorrector, identical control law to the mono engine)
+        const float base = std::isfinite (p.transposeSemis) ? p.transposeSemis : 0.0f;
+        const float frameDt = 1.0f / frameRate_;
+        for (int vi = 0; vi < kMaxVoices; ++vi)
         {
+            Voice& V = voices_[(size_t) vi];
             if (! V.active) continue;
             if (V.seen)
             {
-                // manual editor override (amount / humanize do not apply), else auto target
+                // manual editor override (amount / humanize / flex / vibrato do not apply), else auto target
                 float tgt = 0.0f;
                 const bool ov = p.hooks != nullptr && p.hooks->overrideTarget (frameTime_, V.midi, tgt) && std::isfinite (tgt);
-                float raw;
-                if (ov) { raw = tgt - V.midi; V.hasTarget = false; }
-                else raw = rawCorrection (V, p);
-                const float coeff = ov ? manualCoeff : autoCoeff;
-                if (! V.confirmed) V.corr = 0.0f;
-                else if (V.age == 3 || coeff == 0.0f) V.corr = (coeff == 0.0f) ? raw : (1.0f - coeff) * raw;
-                else V.corr = coeff * V.corr + (1.0f - coeff) * raw;
+                if (V.age == 1) V.corrector.setSeed ((uint32_t) vi * 7919u + 17u);
+                const CorrectionResult cr = V.corrector.process (V.midi, frameDt * (float) V.sinceSeen, p, ov, tgt);
+                V.sinceSeen = 0;
+                if (V.confirmed) { V.corr = cr.shift; V.ampGain = cr.ampGain; V.target = cr.target; }
+                else { V.corr = 0.0f; V.ampGain = 1.0f; V.target = V.midi; }
             }
+            ++V.sinceSeen;
             const float semis = V.confirmed ? V.corr + base : base;
             V.ratio = (semis == 0.0f) ? 1.0f : std::exp2 (semis / 12.0f);
+            // shape-invariant phase offset of this voice (fundamental phase out - in, wrapped)
+            if (V.f0 > 0.0f)
+                V.dphi = princArg (V.dphi + 6.28318530717959f * V.f0 * (V.ratio - 1.0f) * (float) hop_ / (float) sr_);
         }
-    }
-
-    float rawCorrection (Voice& V, const TunerParams& p) const noexcept
-    {
-        const float midi = V.midi;
-        const float t0 = targetMidiFor (midi, p);
-        if (p.amount <= 0.0f || ! std::isfinite (t0) || t0 == midi) { V.hasTarget = false; return 0.0f; }
-        float t = t0;
-        // a note jump (new note on the same voice) starts a fresh decision
-        if (std::fabs (V.hist[2] - V.hist[1]) > 0.35f) V.hasTarget = false;
-        if (V.hasTarget)
-        {
-            // hysteresis: bias the decision 0.08 semitone toward the previous target
-            const float mb = midi + std::clamp (V.lastTarget - midi, -0.08f, 0.08f);
-            const float tb = targetMidiFor (mb, p);
-            if (tb != mb) t = tb + (midi - mb) * (1.0f - std::min (1.0f, p.amount));
-        }
-        V.lastTarget = t; V.hasTarget = true;
-        return t - midi;
     }
 
     //==========================================================================
@@ -929,11 +994,81 @@ private:
     }
 
     //==========================================================================
-    // Cepstrally smoothed log-magnitude envelope. Lifter below the highest voice period.
-    void computeEnvelope (float fHigh)
+    // Spectral envelope for formant preservation / shift, level- and phase-independent:
+    //  1. log magnitudes of the spectral peaks (the upper hull: peaks more than 12 dB below the line
+    //     through their neighbours, i.e. noise maxima between partials, are dropped), linearly
+    //     interpolated across the bins, held constant beyond the first / last peak. Using only the
+    //     peak tops makes the envelope steady on a steady sound (the valleys between partials change
+    //     from frame to frame with the partials' relative phases and made the old envelope, and every
+    //     formant gain, flutter by ~0.7 dB per frame = audible roughness / -35 dB THD+N), and
+    //     independent of the input level. A lone sinusoid gets a flat envelope (gain 1).
+    //  2. cepstral smoothing, lifter below the highest voice period.
+    void computeEnvelope (float fHigh, int nPeaks)
     {
         const int N = N_, H = H_;
-        for (int k = 0; k <= H; ++k) { cepRe_[(size_t) k] = std::log (mag_[(size_t) k] + 1.0e-6f); cepIm_[(size_t) k] = 0.0f; }
+        int nh = 0;
+        int* hull = hull_.data();
+        const float floorMag = frameMaxMag_ * 1.0e-5f + 1.0e-20f;  // -100 dB re. the frame maximum
+        auto lm = [&] (int i) { return std::log (mag_[(size_t) peaks_[(size_t) i].bin] + floorMag); };
+        const float drop = 1.3862944f;              // ln 4 = 12 dB
+        const float minMag = frameMaxMag_ * 3.1622777e-4f;          // peaks within 70 dB of the maximum
+        for (int i = 0; i < nPeaks && nh < (int) hull_.size(); ++i)
+        {
+            const int bi0 = peaks_[(size_t) i].bin;
+            const float mi = mag_[(size_t) bi0];
+            if (mi < minMag) continue;
+            // window sidelobes of a stronger neighbour are not part of the envelope (a lone sine would
+            // otherwise get a "formant" bump). Hann sidelobes fall from -31 dB at 1.5 bins by 18 dB/oct;
+            // anything below 2x that bound next to a stronger peak counts as a sidelobe.
+            bool side = false;
+            for (int j = i - 1; j >= 0 && ! side && bi0 - peaks_[(size_t) j].bin <= 24; --j)
+            {
+                const float d = (float) (bi0 - peaks_[(size_t) j].bin), q = 1.5f / d;
+                side = mi < 0.056f * q * q * q * mag_[(size_t) peaks_[(size_t) j].bin];
+            }
+            for (int j = i + 1; j < nPeaks && ! side && peaks_[(size_t) j].bin - bi0 <= 24; ++j)
+            {
+                const float d = (float) (peaks_[(size_t) j].bin - bi0), q = 1.5f / d;
+                side = mi < 0.056f * q * q * q * mag_[(size_t) peaks_[(size_t) j].bin];
+            }
+            if (side) continue;
+            const float li = lm (i);
+            // pop the top while it lies more than 12 dB below the line from the one before it to i
+            while (nh >= 2)
+            {
+                const int a = hull[nh - 2], b = hull[nh - 1];
+                const float ba = (float) peaks_[(size_t) a].bin, bb = (float) peaks_[(size_t) b].bin, bi = (float) peaks_[(size_t) i].bin;
+                const float t = (bb - ba) / (bi - ba > 0.0f ? bi - ba : 1.0f);
+                const float line = lm (a) + t * (li - lm (a));
+                if (lm (b) < line - drop) --nh; else break;
+            }
+            hull[nh++] = i;
+        }
+        if (nh == 0)
+        {
+            for (int k = 0; k <= H; ++k) logEnv_[(size_t) k] = 0.0f;
+            envValid_ = false;
+            return;
+        }
+        {
+            int h = 0;
+            const int b0 = peaks_[(size_t) hull[0]].bin;
+            const float l0 = lm (hull[0]);
+            for (int k = 0; k <= H; ++k)
+            {
+                while (h + 1 < nh && peaks_[(size_t) hull[h + 1]].bin <= k) ++h;
+                float v;
+                if (k <= b0) v = l0;
+                else if (h + 1 >= nh) v = lm (hull[nh - 1]);
+                else
+                {
+                    const int ka = peaks_[(size_t) hull[h]].bin, kb = peaks_[(size_t) hull[h + 1]].bin;
+                    const float t = (float) (k - ka) / (float) (kb - ka);
+                    v = lm (hull[h]) + t * (lm (hull[h + 1]) - lm (hull[h]));
+                }
+                cepRe_[(size_t) k] = v; cepIm_[(size_t) k] = 0.0f;
+            }
+        }
         fft_.inverseReal (cepRe_.data(), cepIm_.data(), cep_.data());   // N * cepstrum
         const float fh = fHigh > 0.0f ? fHigh : 400.0f;
         int qc = (int) (0.6f * (float) sr_ / fh);
@@ -951,7 +1086,10 @@ private:
         }
         cep_[(size_t) H] = 0.0f;
         fft_.forwardReal (cep_.data(), cepRe_.data(), cepIm_.data());
-        for (int k = 0; k <= H; ++k) logEnv_[(size_t) k] = cepRe_[(size_t) k];
+        // temporal smoothing (40 ms, restarted at onsets) against peaks that come and go between frames
+        const float ec = (envValid_ && ! onset_) ? std::exp (-1.0f / (0.04f * frameRate_)) : 0.0f;
+        for (int k = 0; k <= H; ++k) logEnv_[(size_t) k] = ec * logEnv_[(size_t) k] + (1.0f - ec) * cepRe_[(size_t) k];
+        envValid_ = true;
     }
 
     float envAt (float pos) const noexcept
@@ -970,41 +1108,52 @@ private:
     }
 
     //==========================================================================
-    void synthRegion (const Peak& P, float r)
+    // gain: formant (envelope) correction for this whole region, one value per peak so the
+    // main-lobe shape of the partial is kept (per-bin gains reshape the lobe -> AM / spurious tones).
+    // Partials of a tracked voice are synthesised shape-invariantly: phase = input phase +
+    // h * (accumulated fundamental phase offset), h = harmonic number. This keeps the relative
+    // phases of the harmonics (the waveform shape, like PSOLA), so a voice keeps its crest factor
+    // and its transients (no phasiness, no pre-echo, no peak build-up), and the frequency of
+    // harmonic h moves by exactly h * (r - 1) * f0. Other peaks use classic peak phase locking.
+    void synthRegion (const Peak& P, float r, float gain, const Voice* V)
     {
         const int H = H_;
         float* oR = outRe_.data();
         float* oI = outIm_.data();
         if (r == 1.0f)
         {
-            if (envMode_ == 0)
+            if (gain == 1.0f)
                 for (int m = P.lo; m <= P.hi; ++m) { oR[m] += re_[(size_t) m]; oI[m] += im_[(size_t) m]; }
             else
-                for (int m = P.lo; m <= P.hi; ++m)
-                {
-                    const float g = envGain ((float) m, (float) m);
-                    oR[m] += re_[(size_t) m] * g; oI[m] += im_[(size_t) m] * g;
-                }
+                for (int m = P.lo; m <= P.hi; ++m) { oR[m] += re_[(size_t) m] * gain; oI[m] += im_[(size_t) m] * gain; }
             return;
         }
 
+        // Shift the whole region by an integer number of bins (Laroche & Dolson): the main lobe is
+        // copied unchanged, the exact new frequency comes from the phase advance r * adv. (Linear
+        // interpolation of the magnitudes at fractional offsets flattened the lobe: -0.6 dB level
+        // loss and a +-0.15 dB flutter on a pure tone.)
         const float delta = P.freqBin * (r - 1.0f);
-        const int mPeak = (int) std::lround ((float) P.bin + delta);
+        const int kd = (int) std::lround (delta);
+        const int mPeak = P.bin + kd;
         if (mPeak < 0 || mPeak > H) return; // shifted out of range
-        const float phiPeak = prevSyn_[(size_t) mPeak] + r * adv_[(size_t) P.bin];
         const float ref = phase_[(size_t) P.bin];
-        const int mStart = std::max (0, (int) std::ceil ((float) P.lo - 0.5f + delta));
-        const int mEnd = std::min (H, (int) std::ceil ((float) P.hi + 0.5f + delta) - 1);
+        float phiPeak;
+        if (V != nullptr && V->confirmed && V->f0 > 0.0f)
+        {
+            int h = (int) std::lround (P.freqHz / V->f0);
+            if (h < 1) h = 1;
+            phiPeak = ref + princArg ((float) h * V->dphi);
+        }
+        else
+            phiPeak = onset_ ? ref : prevSyn_[(size_t) mPeak] + r * adv_[(size_t) P.bin];
+        const int mStart = P.lo + kd < 0 ? 0 : P.lo + kd;
+        const int mEnd = P.hi + kd > H ? H : P.hi + kd;
         for (int m = mStart; m <= mEnd; ++m)
         {
-            const float s = (float) m - delta;
-            int i0 = (int) std::floor (s);
-            const float fr = s - (float) i0;
-            const int ia = std::clamp (i0, 0, H), ib = std::clamp (i0 + 1, 0, H);
-            float a = mag_[(size_t) ia] + fr * (mag_[(size_t) ib] - mag_[(size_t) ia]);
-            const int src = std::clamp ((int) std::lround (s), P.lo, P.hi);
+            const int src = m - kd;
+            const float a = mag_[(size_t) src] * gain;
             const float ph = phiPeak + (phase_[(size_t) src] - ref);
-            if (envMode_ != 0) a *= envGain ((float) m, s);
             oR[m] += a * std::cos (ph);
             oI[m] += a * std::sin (ph);
         }
@@ -1018,7 +1167,7 @@ private:
         {
             if (! V.active || ! V.confirmed) continue;
             guiDet_[(size_t) n].store (V.midi, std::memory_order_relaxed);
-            guiTgt_[(size_t) n].store (V.midi + V.corr, std::memory_order_relaxed);
+            guiTgt_[(size_t) n].store (V.target, std::memory_order_relaxed);
             ++n;
         }
         for (int i = n; i < kMaxVoices; ++i)
@@ -1042,7 +1191,7 @@ private:
 
     FFT fft_;
     std::vector<float> win_, synWin_, inRing_, frame_, ola_, outReady_;
-    std::vector<float> re_, im_, mag_, phase_, prevPhase_, adv_, instBin_;
+    std::vector<float> re_, im_, mag_, prevMag_, phase_, prevPhase_, adv_, instBin_;
     std::vector<float> outRe_, outIm_, prevSyn_, logEnv_, cepRe_, cepIm_, cep_;
     int inPos_ = 0, hopCount_ = 0, readPos_ = 0;
 
@@ -1050,6 +1199,12 @@ private:
     std::vector<int> elig_;
     std::vector<float> eligF_;
     std::vector<char> eligUsed_;
+    std::vector<float> peakGain_;
+    std::vector<int> hull_;
+    float otherNorm_ = 1.0f, frameMaxMag_ = 0.0f;
+    bool normLive_[kMaxVoices + 1] {};
+    bool envValid_ = false, onset_ = false;
+    double prevEnergy_ = 0.0;
     int nElig_ = 0;
     std::vector<int> detHits_;
     Detection det_[kMaxVoices] {};
@@ -1057,6 +1212,7 @@ private:
     Voice voices_[kMaxVoices] {};
 
     std::atomic<int> guiCount_ { 0 };
+    std::atomic<float> peakAtomic_ { 0.0f };
     std::array<std::atomic<float>, kMaxVoices> guiDet_ {}, guiTgt_ {};
 };
 

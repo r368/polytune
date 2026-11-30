@@ -122,6 +122,16 @@ static float pitchIn (const juce::AudioBuffer<float>& b, double t0, float loHz, 
     return 69.0f + 12.0f * std::log2 ((best + off) * binHz / 440.0f);
 }
 
+// Steady harmonic tone at a settable pitch and level, for the plugin-level control checks.
+static double gToneMidi = 69.3, gToneGain = 0.1;
+static float tone (double t, int)
+{
+    const double f = 440.0 * std::pow (2.0, (gToneMidi - 69.0) / 12.0);
+    double s = 0.0;
+    for (int k = 1; k <= 6; ++k) s += std::sin (2.0 * juce::MathConstants<double>::pi * f * k * t) / k;
+    return (float) (gToneGain * s);
+}
+
 static void snapshot (juce::Component& c, const juce::File& f)
 {
     auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
@@ -239,7 +249,7 @@ int main()
     }
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed (pv->createEditor());
-        ed->setSize (1100, 700);
+        ed->setSize (1120, 760);
         for (auto* c : ed->getChildren())
             if (auto* b = dynamic_cast<juce::TextButton*> (c))
                 if (b->getButtonText() == "NOTE EDITOR") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
@@ -251,10 +261,78 @@ int main()
         snapshot (*ed, out.getChildFile ("editor_vocal.png"));
     }
 
+    // ---- Plugin-level control checks: every new control is wired to the engines. ----------
+    {
+        auto fresh = [&ph] (std::function<void (PolyTuneProcessor&)> setup)
+        {
+            std::unique_ptr<PolyTuneProcessor> q (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+            q->setPlayHead (&ph);
+            setParam (*q, "mode", 0); setParam (*q, "key", 0); setParam (*q, "scale", 1); setParam (*q, "retune", 0);
+            setup (*q);
+            q->prepareToPlay (48000.0, 512);
+            return q;
+        };
+        auto measure = [&] (PolyTuneProcessor& q, double midi, double gain, float lo, float hi, float* peakOut = nullptr)
+        {
+            gToneMidi = midi; gToneGain = gain;
+            juce::AudioBuffer<float> rec; ph.playing = false;
+            runPass (q, ph, 2.0, &rec, tone);
+            ph.playing = true;
+            if (peakOut) *peakOut = rec.getMagnitude (0, rec.getNumSamples() / 4, rec.getNumSamples() * 3 / 4);
+            return pitchIn (rec, 1.0, lo, hi);
+        };
+
+        { auto q = fresh ([] (PolyTuneProcessor&) {});
+          const float m = measure (*q, 69.3, 0.1, 430, 450); std::printf ("controls: plain %.3f\n", m);
+          check (std::abs (m - 69.0f) < 0.05f, "mono: A4+30c corrected to A4"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "scaleDetune", 20.0f); });
+          const float m = measure (*q, 69.3, 0.1, 430, 450); std::printf ("controls: detune +20c %.3f\n", m);
+          check (std::abs (m - 69.2f) < 0.05f, "Scale Detune +20c lands 20 cents sharp"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "tolerance", 40.0f); });
+          const float m = measure (*q, 69.3, 0.1, 430, 450); std::printf ("controls: tolerance 40c %.3f\n", m);
+          check (std::abs (m - 69.3f) < 0.05f, "Tolerance 40c leaves a 30c-off note alone"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "amount", 50.0f); });
+          const float m = measure (*q, 69.3, 0.1, 430, 450); std::printf ("controls: amount 50%% %.3f\n", m);
+          check (std::abs (m - 69.15f) < 0.05f, "Amount 50% corrects half way"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "transpose", 2.0f); });
+          const float m = measure (*q, 69.3, 0.1, 480, 505); std::printf ("controls: transpose +2 %.3f\n", m);
+          check (std::abs (m - 71.0f) < 0.05f, "Transpose +2 st"); }
+        // Input Type: a low E1+30c (42 Hz) is below the Soprano range (160 Hz+), so Soprano leaves it alone
+        // and Bass Instrument (25-500 Hz) corrects it. Measured on its 4th harmonic.
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "inputType", 1.0f); });
+          const float m = measure (*q, 28.3, 0.3, 160, 180) - 24.0f; std::printf ("controls: soprano on E1+30c %.3f\n", m);
+          check (std::abs (m - 28.3f) < 0.06f, "Input Type Soprano ignores a bass note below its range"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "inputType", 5.0f); });
+          const float m = measure (*q, 28.3, 0.3, 160, 180) - 24.0f; std::printf ("controls: bass on E1+30c %.3f\n", m);
+          check (std::abs (m - 28.0f) < 0.06f, "Input Type Bass Instrument corrects E1"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "inputType", 1.0f); });  // Soprano
+          const float m = measure (*q, 81.3, 0.1, 870, 900); std::printf ("controls: soprano on A5+30c %.3f\n", m);
+          check (std::abs (m - 81.0f) < 0.05f, "Input Type Soprano corrects A5"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "scale", 13.0f);         // Custom: C major + C# bypassed
+              for (int i = 0; i < 12; ++i) setParam (r, ("note" + juce::String (i)).toRawUTF8(), (i == 0 || i == 2 || i == 4 || i == 5 || i == 7 || i == 9 || i == 11) ? 1.0f : 0.0f);
+              setParam (r, "bypass1", 1.0f); });
+          const float m = measure (*q, 73.3, 0.1, 540, 590); std::printf ("controls: bypassed C#5+30c %.3f\n", m);
+          check (std::abs (m - 73.3f) < 0.05f, "Bypass note: C# passes uncorrected"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "scale", 13.0f);
+              for (int i = 0; i < 12; ++i) setParam (r, ("note" + juce::String (i)).toRawUTF8(), (i == 0 || i == 2 || i == 4 || i == 5 || i == 7 || i == 9 || i == 11) ? 1.0f : 0.0f); });
+          const float m = measure (*q, 73.3, 0.1, 550, 600); std::printf ("controls: removed C#5+30c %.3f\n", m);
+          check (std::abs (m - 74.0f) < 0.05f, "Removed note: C# retuned to D"); }
+        { auto q = fresh ([] (PolyTuneProcessor& r) { setParam (r, "formantShift", 0.0f); setParam (r, "throat", 150.0f); });
+          float pk = 0; const float m = measure (*q, 69.3, 0.1, 430, 450, &pk); std::printf ("controls: throat 150%% pitch %.3f\n", m);
+          check (std::abs (m - 69.0f) < 0.05f, "Throat changes tone, not pitch"); }
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            auto q = fresh ([mode] (PolyTuneProcessor& r) { setParam (r, "mode", (float) mode); setParam (r, "output", 6.0f); });
+            float pk = 0; measure (*q, 69.3, 0.5, 430, 450, &pk);
+            std::printf ("controls: hot input (+6 dB output) mode %d peak %.3f\n", mode, pk);
+            check (pk <= 0.967f, "Clip Guard keeps the output peak at or below -0.3 dBFS (mode " + juce::String (mode) + ")");
+        }
+    }
+
     // Editor screenshots.
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
-        ed->setSize (1100, 700);
+        ed->setSize (1120, 760);
         snapshot (*ed, out.getChildFile ("editor_auto.png"));
         for (auto* c : ed->getChildren())
             if (auto* b = dynamic_cast<juce::TextButton*> (c))

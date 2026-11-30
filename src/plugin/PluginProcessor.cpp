@@ -36,6 +36,27 @@ namespace
     }
 }
 
+namespace
+{
+    // Auto-Tune style input types: each sets the detection range (Hz). "Wide" covers every voice.
+    struct InputTypeDef { const char* name; float lo, hi; };
+    const InputTypeDef kInputTypes[] {
+        { "Wide (Any Range)", -1.0f, -1.0f },   // uses the Lowest / Highest knobs
+        { "Soprano",          160.0f, 1600.0f },
+        { "Alto / Tenor",      90.0f, 1100.0f },
+        { "Low Male",          50.0f,  700.0f },
+        { "Instrument",        40.0f, 2500.0f },
+        { "Bass Instrument",   25.0f,  500.0f },
+    };
+}
+
+juce::StringArray PolyTuneProcessor::inputTypeNames()
+{
+    juce::StringArray n;
+    for (auto& t : kInputTypes) n.add (t.name);
+    return n;
+}
+
 juce::StringArray PolyTuneProcessor::scaleNames()
 {
     juce::StringArray n;
@@ -55,6 +76,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     for (int i = 0; i < 12; ++i)
         p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "note" + String (i), 1 },
                                                             "Custom " + noteNames[i], true));
+    for (int i = 0; i < 12; ++i)
+        p.push_back (std::make_unique<AudioParameterBool> (ParameterID { "bypass" + String (i), 1 },
+                                                            "Bypass " + noteNames[i], false));
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("learnMidi"), "Learn Scale From MIDI", false));
 
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("retune"), "Retune Speed",
                     NormalisableRange<float> (0.0f, 400.0f, 0.1f, 0.4f), 20.0f,
@@ -63,8 +88,44 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
                     NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f,
                     AudioParameterFloatAttributes().withLabel ("%")));
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("humanize"), "Humanize",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("tolerance"), "Tolerance",
                     NormalisableRange<float> (0.0f, 50.0f, 0.1f), 0.0f,
                     AudioParameterFloatAttributes().withLabel ("cents")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("flexTune"), "Flex-Tune",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("naturalVibrato"), "Natural Vibrato",
+                    NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("dB")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("scaleDetune"), "Scale Detune",
+                    NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("cents")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("throat"), "Throat Length",
+                    NormalisableRange<float> (50.0f, 180.0f, 0.1f), 100.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("inputType"), "Input Type", inputTypeNames(), 0));
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("vibShape"), "Vibrato Shape",
+                    StringArray { "None", "Sine", "Square", "Sawtooth" }, 0));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibRate"), "Vibrato Rate",
+                    NormalisableRange<float> (0.1f, 10.0f, 0.01f), 5.5f,
+                    AudioParameterFloatAttributes().withLabel ("Hz")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibDepth"), "Vibrato Depth",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 25.0f,
+                    AudioParameterFloatAttributes().withLabel ("cents")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibDelay"), "Vibrato Delay",
+                    NormalisableRange<float> (0.0f, 2000.0f, 1.0f, 0.5f), 300.0f,
+                    AudioParameterFloatAttributes().withLabel ("ms")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibOnset"), "Vibrato Onset",
+                    NormalisableRange<float> (0.0f, 2000.0f, 1.0f, 0.5f), 300.0f,
+                    AudioParameterFloatAttributes().withLabel ("ms")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibVariation"), "Vibrato Variation",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("vibAmp"), "Vibrato Amplitude",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("transpose"), "Transpose",
                     NormalisableRange<float> (-24.0f, 24.0f, 0.01f), 0.0f,
                     AudioParameterFloatAttributes().withLabel ("st")));
@@ -78,7 +139,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("highHz"), "Highest Note",
                     NormalisableRange<float> (200.0f, 4000.0f, 1.0f, 0.4f), 2000.0f,
                     AudioParameterFloatAttributes().withLabel ("Hz")));
-    p.push_back (std::make_unique<AudioParameterFloat> (pid ("sensitivity"), "Sensitivity",
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("sensitivity"), "Tracking",
                     NormalisableRange<float> (0.0f, 100.0f, 0.1f), 50.0f,
                     AudioParameterFloatAttributes().withLabel ("%")));
     p.push_back (std::make_unique<AudioParameterInt> (pid ("voices"), "Max Voices", 1, 8, 6));
@@ -99,6 +160,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("output"), "Output",
                     NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f,
                     AudioParameterFloatAttributes().withLabel ("dB")));
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("clipGuard"), "Clip Guard", true));
 
     return { p.begin(), p.end() };
 }
@@ -130,6 +192,26 @@ void PolyTuneProcessor::timerCallback()
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
     noteHooks.pump();
+
+    // Learn Scale From MIDI: the notes being held become the custom scale.
+    if (getF (apvts, "learnMidi") > 0.5f)
+    {
+        std::array<bool, 12> held {};
+        bool any = false;
+        for (int n = 0; n < 128; ++n)
+            if (midiHeldForGui[(size_t) n].load (std::memory_order_relaxed)) { held[(size_t) (n % 12)] = true; any = true; }
+        if (any)
+        {
+            for (int n = 0; n < 12; ++n)
+                if (auto* prm = apvts.getParameter ("note" + juce::String (n)))
+                    if ((prm->getValue() > 0.5f) != held[(size_t) n]) prm->setValueNotifyingHost (held[(size_t) n] ? 1.0f : 0.0f);
+            if (auto* sc = apvts.getParameter ("scale"))
+            {
+                const float custom = sc->convertTo0to1 ((float) (scaleNames().size() - 1));
+                if (std::abs (sc->getValue() - custom) > 1.0e-4f) sc->setValueNotifyingHost (custom);
+            }
+        }
+    }
 }
 
 PolyTuneProcessor::~PolyTuneProcessor() { stopTimer(); }
@@ -170,6 +252,8 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     dryDelay.prepare ({ sampleRate, (juce::uint32) currentBlock, 2 });
     dryDelay.setMaximumDelayInSamples (juce::jmax (latencyFor (1, 1), latencyFor (1, 0), latencyFor (0, 0)) + 16);
 
+    guardGain = 1.0f;
+    guardRelease = 1.0f - std::exp (-1.0f / (0.120f * (float) sampleRate));
     wetGain.reset (sampleRate, 0.05);
     outGain.reset (sampleRate, 0.05);
     wetGain.setCurrentAndTargetValue (getF (apvts, "mix") * 0.01f);
@@ -217,21 +301,56 @@ std::array<bool, 12> PolyTuneProcessor::currentMask() const
     return mask;
 }
 
+std::array<bool, 12> PolyTuneProcessor::currentBypass() const
+{
+    std::array<bool, 12> b {};
+    const auto mask = currentMask();
+    for (int i = 0; i < 12; ++i)
+        b[(size_t) i] = ! mask[(size_t) i] && getF (apvts, ("bypass" + juce::String (i)).toRawUTF8()) > 0.5f;
+    return b;
+}
+
 void PolyTuneProcessor::buildParams (polytune::TunerParams& p)
 {
     p.pitchClassMask = currentMask();
+    p.pitchClassBypass = currentBypass();
     p.useMidiTargets = getF (apvts, "midiTargets") > 0.5f;
     p.midiAnyOctave = getF (apvts, "midiAnyOctave") > 0.5f;
     p.midiNotesHeld = midiHeld;
     p.retuneMs = getF (apvts, "retune");
     p.amount = getF (apvts, "amount") * 0.01f;
-    p.humanizeCents = getF (apvts, "humanize");
+    p.humanize = getF (apvts, "humanize") * 0.01f;
+    p.onsetGraceMs = p.humanize * kHumanizeGraceMs;
+    p.toleranceCents = getF (apvts, "tolerance");
+    p.flexTune = getF (apvts, "flexTune") * 0.01f;
+    p.naturalVibratoDb = getF (apvts, "naturalVibrato");
+    p.scaleDetuneCents = getF (apvts, "scaleDetune");
     p.transposeSemis = getF (apvts, "transpose");
     p.referenceA4 = getF (apvts, "a4");
     p.preserveFormants = getF (apvts, "formant") > 0.5f;
-    p.formantShiftSemis = getF (apvts, "formantShift");
-    p.minFreqHz = getF (apvts, "lowHz");
-    p.maxFreqHz = juce::jmax (p.minFreqHz * 2.0f, getF (apvts, "highHz"));
+    // Throat Length: a longer throat lowers the formants (100% = natural).
+    const float throat = getF (apvts, "throat") * 0.01f;
+    p.formantShiftSemis = getF (apvts, "formantShift") - 12.0f * std::log2 (throat > 0.1f ? throat : 0.1f);
+
+    const int it = juce::jlimit (0, (int) std::size (kInputTypes) - 1, (int) getF (apvts, "inputType"));
+    if (kInputTypes[it].lo > 0.0f)
+    {
+        p.minFreqHz = kInputTypes[it].lo;
+        p.maxFreqHz = kInputTypes[it].hi;
+    }
+    else
+    {
+        p.minFreqHz = getF (apvts, "lowHz");
+        p.maxFreqHz = juce::jmax (p.minFreqHz * 2.0f, getF (apvts, "highHz"));
+    }
+
+    p.vibratoShape = (int) getF (apvts, "vibShape");
+    p.vibratoRateHz = getF (apvts, "vibRate");
+    p.vibratoDepthCents = getF (apvts, "vibDepth");
+    p.vibratoDelayMs = getF (apvts, "vibDelay");
+    p.vibratoOnsetMs = getF (apvts, "vibOnset");
+    p.vibratoVariation = getF (apvts, "vibVariation") * 0.01f;
+    p.vibratoAmpPercent = getF (apvts, "vibAmp");
     p.manualRetuneMs = getF (apvts, "noteRetune");
     p.sensitivity = getF (apvts, "sensitivity") * 0.01f;
     p.maxVoices = (int) getF (apvts, "voices");
@@ -303,16 +422,30 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         engineFor (mode, activeQuality, ch)->process (buffer.getWritePointer (ch), numSamples, params);
     }
 
+    const bool guard = getF (apvts, "clipGuard") > 0.5f;
     for (int i = 0; i < numSamples; ++i)
     {
         const float w = wetGain.getNextValue();
         const float g = outGain.getNextValue();
+        float peak = 0.0f;
         for (int ch = 0; ch < numCh; ++ch)
         {
             auto* d = buffer.getWritePointer (ch);
             d[i] = (w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i]) * g;
+            const float a = std::abs (d[i]);
+            if (a > peak) peak = a;
+        }
+        if (guard)
+        {
+            // Clip Guard: a peak limiter that only acts above -0.3 dBFS (linked across channels,
+            // instant attack, 120 ms release), so nothing ever leaves the plugin clipped.
+            const float want = peak > kGuardCeiling ? kGuardCeiling / peak : 1.0f;
+            guardGain = want < guardGain ? want : guardGain + (1.0f - guardGain) * guardRelease;
+            if (guardGain < 1.0f)
+                for (int ch = 0; ch < numCh; ++ch) buffer.getWritePointer (ch)[i] *= guardGain;
         }
     }
+    if (! guard) guardGain = 1.0f;
 
     // Meter data from channel 0.
     float det[kMaxMeter], tgt[kMaxMeter];

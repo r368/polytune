@@ -43,8 +43,11 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
     static juce::StringArray scaleNames();
+    static juce::StringArray inputTypeNames();
+    static constexpr float kHumanizeGraceMs = 80.0f; // onset grace at Humanize 100%
     // Pitch-class mask for the current key/scale (or the custom notes).
     std::array<bool, 12> currentMask() const;
+    std::array<bool, 12> currentBypass() const;   // Auto-Tune "Bypass" notes (only for notes not in the scale)
 
     // GUI meter data, written by the audio thread.
     static constexpr int kMaxMeter = 8;
@@ -75,6 +78,8 @@ private:
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> dryDelay { 1 << 16 };
     juce::SmoothedValue<float> wetGain, outGain;
 
+    static constexpr float kGuardCeiling = 0.966f; // -0.3 dBFS
+    float guardGain = 1.0f, guardRelease = 0.0002f;
     bool wasPlaying = false;
     int activeMode = -1;
     int activeQuality = -1;

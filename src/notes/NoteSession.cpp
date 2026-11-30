@@ -317,7 +317,157 @@ NoteModel noteModel (const Analysis& a, size_t i0, size_t i1, const Segmentation
     return nm;
 }
 
-struct Seg { size_t a, b; double t0, t1; float centre; };
+// Boundary kinds: 0 = pitch departure (step 1), 1 = plateau (centre moved to another level),
+// 2 = re-articulation (amplitude valley; never merged for being at the same pitch).
+struct Seg { size_t a, b; double t0, t1; float centre; int kind; };
+
+// Amplitude valleys of a track (indices, unsorted): the smoothed level (dB: 5-point median,
+// then a 20 ms box) has a local minimum (within +-30 ms) that lies >= ampDipDb below the
+// highest level within ampWindow on both sides. Needs amplitudes on >= 90% of the points
+// (0 = unknown is filled from the previous known value). Valleys closer than 40 ms to a
+// pitch boundary, closer than max(minNoteLength, 80 ms) to a deeper valley, or closer than
+// minNoteLength / 2 to the track ends are skipped.
+void amplitudeCuts (const std::vector<PitchPoint>& pts, const Analysis& a, const std::vector<size_t>& starts,
+                    const SegmentationConfig& cfg, std::vector<size_t>& out)
+{
+    const size_t n = pts.size();
+    if (n < 16 || ! (cfg.ampDipDb > 0.0f)) return;
+    size_t known = 0;
+    double last = 0.0;
+    bool haveLast = false;
+    for (const PitchPoint& p : pts)
+        if (p.amp > 0.0f) { ++known; if (! haveLast) { last = 20.0 * std::log10 ((double) p.amp); haveLast = true; } }
+    if (known * 10 < n * 9) return;
+    std::vector<double> db (n), e (n), P (n + 1, 0.0);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (pts[i].amp > 0.0f) last = 20.0 * std::log10 ((double) pts[i].amp);
+        db[i] = last;
+    }
+    for (size_t i = 0; i < n; ++i)
+    {
+        double w[5]; int k = 0;
+        const size_t lo = i >= 2 ? i - 2 : 0, hi = i + 2 < n ? i + 2 : n - 1;
+        for (size_t j = lo; j <= hi; ++j) w[k++] = db[j];
+        for (int x = 1; x < k; ++x)
+            for (int y = x; y > 0 && w[y - 1] > w[y]; --y) std::swap (w[y - 1], w[y]);
+        P[i + 1] = P[i] + w[k / 2];
+    }
+    for (size_t i = 0; i < n; ++i)
+    {
+        const size_t lo = (size_t) (std::lower_bound (a.t.begin(), a.t.end(), a.t[i] - 0.010) - a.t.begin());
+        const size_t hi = (size_t) (std::upper_bound (a.t.begin(), a.t.end(), a.t[i] + 0.010) - a.t.begin());
+        e[i] = (P[hi] - P[lo]) / (double) (hi - lo);
+    }
+    struct Cand { double depth; size_t i; };
+    std::vector<Cand> cands;
+    for (size_t i = 1; i + 1 < n; ++i)
+    {
+        bool isMin = true;   // a flat bottom yields its last point
+        for (size_t j = i; isMin && j-- > 0 && a.t[i] - a.t[j] <= 0.030;) if (e[j] < e[i]) isMin = false;
+        for (size_t j = i + 1; isMin && j < n && a.t[j] - a.t[i] <= 0.030; ++j) if (e[j] <= e[i]) isMin = false;
+        if (! isMin) continue;
+        double lp = -1e300, rp = -1e300;
+        for (size_t j = i; j-- > 0 && a.t[i] - a.t[j] <= cfg.ampWindow;) if (e[j] > lp) lp = e[j];
+        for (size_t j = i + 1; j < n && a.t[j] - a.t[i] <= cfg.ampWindow; ++j) if (e[j] > rp) rp = e[j];
+        const double depth = (lp < rp ? lp : rp) - e[i];
+        if (depth >= (double) cfg.ampDipDb) cands.push_back ({ depth, i });
+    }
+    std::sort (cands.begin(), cands.end(), [] (const Cand& x, const Cand& y) { return x.depth > y.depth || (x.depth == y.depth && x.i < y.i); });
+    const double sep = cfg.minNoteLength > 0.08 ? cfg.minNoteLength : 0.08;
+    const size_t first = out.size();
+    for (const Cand& c : cands)
+    {
+        const double tc = a.t[c.i];
+        if (tc - a.t[0] < 0.5 * cfg.minNoteLength || a.t[n - 1] - tc < 0.5 * cfg.minNoteLength) continue;
+        bool ok = true;
+        for (size_t s : starts) if (s > 0 && std::fabs (a.t[s] - tc) < 0.040) { ok = false; break; }
+        for (size_t k = first; ok && k < out.size(); ++k) if (std::fabs (a.t[out[k]] - tc) < sep) ok = false;
+        if (ok) out.push_back (c.i);
+    }
+}
+
+// Plateau shifts inside the points [ra, rb) of a track (indices appended, unsorted): see
+// SegmentationConfig. D(i) = median C over (t+g, t+g+H] - median C over [t-g-H, t-g), with
+// g = max(0.3 plateauHold, half the local vibrato period) and H = 0.7 plateauHold; candidates are local
+// maxima of |D| >= plateauSemis whose two windows are flat (see `flat` below), strongest first,
+// at least rad = 0.5 (g + H) apart.
+struct PlateauCut { size_t i; double rad; float shift; };
+void plateauCuts (const Analysis& a, size_t ra, size_t rb, const SegmentationConfig& cfg, std::vector<PlateauCut>& out)
+{
+    if (rb < ra + 12 || ! (cfg.plateauSemis > 0.0f) || ! (cfg.plateauHold > 0.0)) return;
+    const double g0 = 0.3 * cfg.plateauHold, h0 = 0.7 * cfg.plateauHold;
+    // near the track ends C's box is shifted inside the track (constant there): not usable
+    double ta = a.t[ra], tb = a.t[rb - 1];
+    {
+        const double t0 = a.t.front(), tN = a.t.back();
+        for (size_t i = ra; i < rb && a.t[i] - 0.5 * (double) a.W[i] < t0; ++i) ta = a.t[i];
+        for (size_t i = rb; i-- > ra && a.t[i] + 0.5 * (double) a.W[i] > tN;) tb = a.t[i];
+    }
+    if (tb - ta < 2.0 * (g0 + h0)) return;
+    const auto tBeg = a.t.begin() + (long) ra, tEnd = a.t.begin() + (long) rb;
+    auto lowIdx = [&] (double x) { return (size_t) (std::lower_bound (tBeg, tEnd, x) - a.t.begin()); };
+    auto upIdx = [&] (double x) { return (size_t) (std::upper_bound (tBeg, tEnd, x) - a.t.begin()); };
+    std::vector<float> win;
+    auto med = [&] (size_t i0, size_t i1) { win.assign (a.C.begin() + (long) i0, a.C.begin() + (long) i1); return medianOf (win); };
+    struct Win { size_t l0, l1, r0, r1; double H; };   // H: reach (guard + window)
+    const size_t m = rb - ra;
+    std::vector<float> D (m, 0.0f);
+    std::vector<Win> wins (m);
+    std::vector<uint8_t> has (m, 0);
+    for (size_t i = ra; i < rb; ++i)
+    {
+        // inside vibrato C is a one-period box mean, which spreads a step over one period:
+        // the guard then covers half a period on each side
+        const double Wi = (double) a.W[i];
+        const double H = h0, g = g0 > 0.5 * Wi ? g0 : 0.5 * Wi;
+        const double t = a.t[i];
+        if (t - g - H < ta || t + g + H > tb) continue;
+        Win w { lowIdx (t - g - H), lowIdx (t - g), upIdx (t + g), upIdx (t + g + H), g + H };
+        if (w.l1 < w.l0 + 4 || w.r1 < w.r0 + 4) continue;
+        D[i - ra] = med (w.r0, w.r1) - med (w.l0, w.l1);
+        wins[i - ra] = w; has[i - ra] = 1;
+    }
+    // A level is flat when a quadratic c0 + c1 u + c2 u^2 (u = -1 .. 1 across the window) fitted
+    // to C has |c1| <= 0.1 |D| (no ramp: a ramp gives ~0.27) and |c2| <= 0.12 |D| (no cap: the
+    // crest / trough of a 4..8 Hz vibrato that the detector missed gives >= ~0.16).
+    auto flat = [&a] (size_t i0, size_t i1, float d) {
+        const double tm = 0.5 * (a.t[i0] + a.t[i1 - 1]), hw = 0.5 * (a.t[i1 - 1] - a.t[i0]);
+        if (! (hw > 0.0)) return false;
+        double S[5] = {}, Y[3] = {};
+        for (size_t i = i0; i < i1; ++i)
+        {
+            const double u = (a.t[i] - tm) / hw, u2 = u * u, y = a.C[i];
+            S[0] += 1; S[1] += u; S[2] += u2; S[3] += u2 * u; S[4] += u2 * u2;
+            Y[0] += y; Y[1] += u * y; Y[2] += u2 * y;
+        }
+        double M[9] = { S[0], S[1], S[2], S[1], S[2], S[3], S[2], S[3], S[4] }, r[3] = { Y[0], Y[1], Y[2] }, x[3];
+        if (! solveN (M, r, x, 3)) return false;
+        return std::fabs (x[1]) <= 0.10 * (double) d && std::fabs (x[2]) <= 0.12 * (double) d;
+    };
+    struct Cand { float d; size_t i; };
+    std::vector<Cand> cands;
+    for (size_t k = 0; k < m; ++k)
+    {
+        if (! has[k]) continue;
+        const float d = std::fabs (D[k]);
+        if (d < cfg.plateauSemis) continue;
+        if (k > 0 && has[k - 1] && std::fabs (D[k - 1]) > d) continue;
+        if (k + 1 < m && has[k + 1] && std::fabs (D[k + 1]) > d) continue;
+        const Win& w = wins[k];
+        if (! flat (w.l0, w.l1, d) || ! flat (w.r0, w.r1, d)) continue;
+        cands.push_back ({ d, ra + k });
+    }
+    std::sort (cands.begin(), cands.end(), [] (const Cand& x, const Cand& y) { return x.d > y.d || (x.d == y.d && x.i < y.i); });
+    const size_t first = out.size();
+    for (const Cand& c : cands)
+    {
+        const double rad = 0.5 * wins[c.i - ra].H;   // H holds the reach g + H
+        bool ok = true;
+        for (size_t k = first; ok && k < out.size(); ++k) if (std::fabs (a.t[out[k].i] - a.t[c.i]) < rad) ok = false;
+        if (ok) out.push_back ({ c.i, rad, c.d });
+    }
+}
 
 // Segments one voice track into notes (appended to out, state Auto, ids/voices unset).
 void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig& cfg, double halfHop, std::vector<Note>& out)
@@ -359,12 +509,47 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         }
     }
 
-    std::vector<Seg> segs;
-    for (size_t k = 0; k < starts.size(); ++k)
+    // ---- 1b. re-articulations (amplitude valleys), then plateaus between all boundaries so far
+    std::vector<std::pair<size_t, int>> bnd;   // (first point, kind)
+    for (size_t s : starts) bnd.push_back ({ s, 0 });
     {
-        const size_t sa = starts[k], sb = k + 1 < starts.size() ? starts[k + 1] : n;
-        segs.push_back ({ sa, sb, 0.0, 0.0, 0.0f });
+        std::vector<size_t> cuts;
+        amplitudeCuts (pts, a, starts, cfg, cuts);
+        for (size_t c : cuts) bnd.push_back ({ c, 2 });
+        // plateaus over the whole track. One within rad of a departure / valley boundary is that
+        // boundary; a departure confirmed by a SMALL shift (< 2 plateauSemis) becomes a plateau
+        // boundary (it then needs a smaller centre difference to survive); bigger steps keep
+        // the departure rules
+        std::vector<PlateauCut> pc;
+        plateauCuts (a, 0, n, cfg, pc);
+        const size_t nb = bnd.size();
+        for (const PlateauCut& c : pc)
+        {
+            size_t near = nb;
+            for (size_t k = 1; k < nb; ++k)
+                if (std::fabs (a.t[bnd[k].first] - a.t[c.i]) < c.rad
+                    && (near == nb || std::fabs (a.t[bnd[k].first] - a.t[c.i]) < std::fabs (a.t[bnd[near].first] - a.t[c.i]))) near = k;
+            if (near == nb) bnd.push_back ({ c.i, 1 });
+            else if (bnd[near].second == 0 && c.shift < 2.0f * cfg.plateauSemis) bnd[near].second = 1;
+        }
+        std::sort (bnd.begin(), bnd.end());
     }
+
+    std::vector<Seg> segs;
+    for (size_t k = 0; k < bnd.size(); ++k)
+    {
+        const size_t sa = bnd[k].first, sb = k + 1 < bnd.size() ? bnd[k + 1].first : n;
+        segs.push_back ({ sa, sb, 0.0, 0.0, 0.0f, bnd[k].second });
+    }
+    // max centre difference at which two neighbours count as the same note (by the kind of the
+    // boundary at the start of `right`); < 0: never
+    auto sameThr = [&cfg] (const Seg& right) {
+        if (right.kind == 2) return -1.0f;
+        const float p = 0.75f * cfg.splitSemis;
+        if (right.kind == 0) return p;
+        const float q = 0.7f * cfg.plateauSemis;
+        return q < p ? q : p;
+    };
     auto setTimes = [&] {
         for (size_t k = 0; k < segs.size(); ++k)
         {
@@ -425,7 +610,7 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         // ---- 2a. neighbours at (almost) the same pitch are one note
         for (size_t k = 0; k + 1 < segs.size();)
         {
-            if (std::fabs (segs[k].centre - segs[k + 1].centre) < 0.75f * cfg.splitSemis)
+            if (std::fabs (segs[k].centre - segs[k + 1].centre) < sameThr (segs[k + 1]))
             {
                 segs[k].b = segs[k + 1].b; segs[k].t1 = segs[k + 1].t1;
                 segs.erase (segs.begin() + (long) (k + 1));
@@ -438,10 +623,15 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         // note: catches wide vibrato whose oscillation was too short to be detected as a chain
         for (size_t k = 0; k + 1 < segs.size();)
         {
+            if (segs[k + 1].kind == 2) { ++k; continue; }
             const NoteModel u = noteModel (a, segs[k].a, segs[k + 1].b, cfg, true);
             const double amp = std::hypot (u.sa, u.ca);
             const double dur = a.t[segs[k + 1].b - 1] - a.t[segs[k].a];
-            if (u.vib && amp >= 0.25 && amp <= 1.4 && dur * u.w >= 2.0 * kPi && u.rms <= std::min (0.2, 0.3 * amp))
+            // a plateau boundary is also undone by a smaller vibrato (a short note holds too few
+            // cycles for the vibrato detector, and its crest / trough look like two levels)
+            const bool vibPlateau = segs[k + 1].kind == 1 && u.vib && amp >= 0.06 && amp <= 1.4 && dur * u.w >= 1.5 * kPi
+                                    && u.rms <= 0.08 && u.rms <= 0.35 * amp;
+            if (vibPlateau || (u.vib && amp >= 0.25 && amp <= 1.4 && dur * u.w >= 2.0 * kPi && u.rms <= std::min (0.2, 0.3 * amp)))
             {
                 segs[k].b = segs[k + 1].b; segs[k].t1 = segs[k + 1].t1;
                 segs.erase (segs.begin() + (long) (k + 1));
@@ -458,6 +648,7 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         for (size_t k = 0; k + 1 < segs.size(); ++k)
         {
             Seg& Lf = segs[k]; Seg& Rt = segs[k + 1];
+            if (Rt.kind == 2) continue;   // stays at the amplitude valley
             const size_t b0 = Rt.a;
             const double reach = 0.5 * std::max (a.W[b0 - 1], a.W[b0]) + 0.04;
             size_t lo = b0, hi = b0;
@@ -482,14 +673,14 @@ void segmentTrack (const std::vector<PitchPoint>& pts, const SegmentationConfig&
         for (size_t k = 0; k < segs.size(); ++k)
         {
             if (segs[k].t1 - segs[k].t0 < cfg.minNoteLength) again = true;
-            if (k + 1 < segs.size() && std::fabs (segs[k].centre - segs[k + 1].centre) < 0.75f * cfg.splitSemis) again = true;
+            if (k + 1 < segs.size() && std::fabs (segs[k].centre - segs[k + 1].centre) < sameThr (segs[k + 1])) again = true;
         }
         if (! again) break;
     }
     // a last merge if refinement produced a short segment on the final pass
     for (size_t k = 0; k < segs.size() && segs.size() > 1;)
     {
-        const bool same = k > 0 && std::fabs (segs[k].centre - segs[k - 1].centre) < 0.75f * cfg.splitSemis;
+        const bool same = k > 0 && std::fabs (segs[k].centre - segs[k - 1].centre) < sameThr (segs[k]);
         if (segs[k].t1 - segs[k].t0 >= cfg.minNoteLength && ! same) { ++k; continue; }
         const size_t into = k == 0 ? 1 : k - 1;
         const size_t lo = std::min (into, k), hi = std::max (into, k);
@@ -1109,13 +1300,31 @@ struct Reader
 };
 
 constexpr char kMagic[4] = { 'P', 'T', 'N', 'S' };
-constexpr uint8_t kVersion = 2;
+constexpr uint8_t kVersion = 3;
 
 } // namespace
 
 // =======================================================================================
 
 void analyseNote (Note& note, const SegmentationConfig& cfg) { analyseNoteImpl (note, cfg); }
+
+SegmentationConfig effectiveConfig (const SegmentationConfig& cfg)
+{
+    SegmentationConfig e = cfg;
+    float d = cfg.detail;
+    if (! (d >= 0.0f)) d = 0.0f;   // also NaN
+    if (d > 1.0f) d = 1.0f;
+    e.detail = d;
+    const double g = 0.5 - (double) d;
+    if (g == 0.0) return e;
+    const double fSplit = std::exp2 (0.6 * g);
+    e.splitSemis = (float) ((double) cfg.splitSemis * fSplit);
+    e.minNoteLength = cfg.minNoteLength * fSplit;
+    e.plateauSemis = (float) ((double) cfg.plateauSemis * std::exp2 (2.0 * g));
+    e.plateauHold = cfg.plateauHold * std::exp2 (g);
+    e.ampDipDb = (float) ((double) cfg.ampDipDb * std::exp2 (1.4 * g));
+    return e;
+}
 
 float estimateCentre (const std::vector<PitchPoint>& curve, const SegmentationConfig& cfg)
 {
@@ -1401,8 +1610,20 @@ void NoteSession::resegmentAll()
     resegmentRange (-kInf, kInf, true);
 }
 
-void NoteSession::resegmentRange (double d0, double d1, bool all)
+void NoteSession::setDetail (float d)
 {
+    if (! std::isfinite (d)) return;
+    if (d < 0.0f) d = 0.0f;
+    if (d > 1.0f) d = 1.0f;
+    if (d == cfg_.detail) return;
+    cfg_.detail = d;
+    dirty_ = false;
+    resegmentRange (-kInf, kInf, true, true);
+}
+
+void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityTransfer)
+{
+    const SegmentationConfig seg = effectiveConfig (cfg_);
     const double tol = 2.0 * cfg_.gapTolerance;
     std::vector<Note> old, kept;
     if (all) old = std::move (notes_);
@@ -1439,7 +1660,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all)
             halfHop = std::min (0.01, 0.5 * dts[dts.size() / 2]);
         }
         auto tracks = linkTracks (frames_.data() + fa, fb - fa, cfg_);
-        for (const auto& tr : tracks) segmentTrack (tr, cfg_, halfHop, fresh);
+        for (const auto& tr : tracks) segmentTrack (tr, seg, halfHop, fresh);
         for (Note& nt : fresh) { analyseNoteImpl (nt, cfg_); nt.editedPitch = nt.originalCentre; }
     }
 
@@ -1461,6 +1682,63 @@ void NoteSession::resegmentRange (double d0, double d1, bool all)
         }
     }
     assignLanes (fresh, lanes);
+
+    if (majorityTransfer)
+    {
+        // ---- majority overlap (see setDetail): shared captured points between new and old notes
+        struct Key { double t; float m; uint32_t o; };
+        std::vector<Key> keys;
+        for (size_t j = 0; j < old.size(); ++j)
+            for (const PitchPoint& p : old[j].curve) keys.push_back ({ p.time, p.midi, (uint32_t) j });
+        auto less = [] (const Key& x, const Key& y) { return x.t < y.t || (x.t == y.t && (x.m < y.m || (x.m == y.m && x.o < y.o))); };
+        std::sort (keys.begin(), keys.end(), less);
+        struct Pair { size_t shared, n, o; };
+        std::vector<Pair> pairs;
+        std::vector<std::pair<uint32_t, size_t>> cnt;
+        for (size_t i = 0; i < fresh.size(); ++i)
+        {
+            cnt.clear();
+            for (const PitchPoint& p : fresh[i].curve)
+            {
+                auto it = std::lower_bound (keys.begin(), keys.end(), Key { p.time, p.midi, 0u }, less);
+                for (; it != keys.end() && it->t == p.time && it->m == p.midi; ++it)
+                {
+                    bool found = false;
+                    for (auto& c : cnt) if (c.first == it->o) { ++c.second; found = true; break; }
+                    if (! found) cnt.push_back ({ it->o, 1 });
+                }
+            }
+            for (const auto& c : cnt) pairs.push_back ({ c.second, i, (size_t) c.first });
+        }
+        auto majority = [&] (const Pair& pr) {
+            return 2 * pr.shared >= fresh[pr.n].curve.size() || 2 * pr.shared >= old[pr.o].curve.size();
+        };
+        auto edited = [] (const Note& o) {
+            return o.state != NoteState::Auto || o.editedPitch != o.originalCentre || o.modScale != 1.0f || o.driftScale != 1.0f;
+        };
+        std::sort (pairs.begin(), pairs.end(), [] (const Pair& x, const Pair& y) {
+            return x.shared > y.shared || (x.shared == y.shared && (x.n < y.n || (x.n == y.n && x.o < y.o))); });
+        std::vector<bool> oldTaken (old.size(), false), gotId (fresh.size(), false), gotEdit (fresh.size(), false);
+        for (const Pair& pr : pairs)
+        {
+            if (! majority (pr)) continue;
+            if (! gotId[pr.n] && ! oldTaken[pr.o]) { fresh[pr.n].id = old[pr.o].id; gotId[pr.n] = oldTaken[pr.o] = true; }
+            const Note& o = old[pr.o];
+            if (! gotEdit[pr.n] && edited (o))
+            {
+                Note& nt = fresh[pr.n];
+                gotEdit[pr.n] = true;
+                nt.state = o.state; nt.modScale = o.modScale; nt.driftScale = o.driftScale;
+                nt.editedPitch = o.editedPitch + o.driftScale * (nt.originalCentre - o.originalCentre);
+            }
+        }
+        for (size_t i = 0; i < fresh.size(); ++i) if (! gotId[i]) fresh[i].id = newId();
+        notes_ = std::move (kept);
+        for (Note& nt : fresh) notes_.push_back (std::move (nt));
+        sortNotes();
+        touch();
+        return;
+    }
 
     // ---- transfer ids and edits from the notes that were replaced
     struct Cand { double score; size_t n, o; };
@@ -1615,6 +1893,121 @@ void NoteSession::resetAll()
     touch();
 }
 
+int NoteSession::correctPitchCentre (const std::vector<uint32_t>& ids, float amount, const std::function<float (float)>& snap)
+{
+    if (! std::isfinite (amount)) return 0;
+    if (amount < 0.0f) amount = 0.0f;
+    if (amount > 1.0f) amount = 1.0f;
+    int changed = 0;
+    for (uint32_t id : ids)
+    {
+        Note* nt = find (id);
+        if (nt == nullptr || nt->state == NoteState::Bypass) continue;
+        const float p = nt->state == NoteState::Manual ? nt->editedPitch : nt->originalCentre;
+        const float target = snap ? snap (p) : std::round (p);
+        if (! std::isfinite (target)) continue;
+        float e = p + amount * (target - p);
+        if (e < -24.0f) e = -24.0f;
+        if (e > 151.0f) e = 151.0f;
+        nt->editedPitch = e;
+        nt->state = NoteState::Manual;
+        ++changed;
+    }
+    if (changed > 0) touch();
+    return changed;
+}
+
+int NoteSession::correctPitchDrift (const std::vector<uint32_t>& ids, float amount)
+{
+    if (! std::isfinite (amount)) return 0;
+    if (amount < 0.0f) amount = 0.0f;
+    if (amount > 1.0f) amount = 1.0f;
+    int changed = 0;
+    for (uint32_t id : ids)
+    {
+        Note* nt = find (id);
+        if (nt == nullptr || nt->state == NoteState::Bypass) continue;
+        makeManual (*nt);
+        nt->driftScale = nt->driftScale * (1.0f - amount);
+        ++changed;
+    }
+    if (changed > 0) touch();
+    return changed;
+}
+
+void NoteSession::voiceTrack (int voice, double t0, double t1, std::vector<PitchPoint>& out) const { trackImpl (voice, t0, t1, false, out); }
+void NoteSession::editedTrack (int voice, double t0, double t1, std::vector<PitchPoint>& out) const { trackImpl (voice, t0, t1, true, out); }
+
+void NoteSession::trackImpl (int voice, double t0, double t1, bool edited, std::vector<PitchPoint>& out) const
+{
+    out.clear();
+    if (! (t1 >= t0)) return;
+    const double margin = 0.25;   // neighbours just outside the range still shape the transitions
+    std::vector<const Note*> ns;
+    for (const Note& nt : notes_)
+    {
+        if (nt.start > t1 + margin) break;
+        if (nt.voice == voice && nt.end >= t0 - margin && ! nt.curve.empty()) ns.push_back (&nt);
+    }
+    std::vector<PitchPoint> pts;
+    std::vector<float> mapped;
+    std::vector<uint8_t> brk;           // a break before this point
+    std::vector<size_t> first;          // first point of each note in pts
+    const double gapEps = cfg_.gapTolerance + 1e-7;
+    for (const Note* nt : ns)
+    {
+        first.push_back (pts.size());
+        for (const PitchPoint& p : nt->curve)
+        {
+            const bool b = ! pts.empty() && (p.time - pts.back().time > gapEps || std::fabs (p.midi - pts.back().midi) > cfg_.linkSemis);
+            pts.push_back (p);
+            brk.push_back (b ? 1 : 0);
+            mapped.push_back (edited ? nt->mapPitch (p.time, p.midi) : p.midi);
+        }
+    }
+    first.push_back (pts.size());
+    if (edited)
+    {
+        const std::vector<float> base = mapped;
+        auto smooth = [] (double u) { return u <= 0.0 ? 0.0 : (u >= 1.0 ? 1.0 : u * u * (3.0 - 2.0 * u)); };
+        for (size_t k = 0; k + 1 < ns.size(); ++k)
+        {
+            const size_t la = first[k + 1] - 1, fb = first[k + 1];
+            if (fb >= pts.size() || brk[fb] || first[k + 1] == first[k]) continue;
+            const double offA = (double) base[la] - pts[la].midi, offB = (double) base[fb] - pts[fb].midi;
+            const double delta = offB - offA;
+            if (std::fabs (delta) < 1e-7) continue;
+            const Note& A = *ns[k]; const Note& B = *ns[k + 1];
+            const double tb = 0.5 * (pts[la].time + pts[fb].time);
+            double wl = tb - A.stableEnd, wr = B.stableStart - tb;
+            if (! (wl >= 0.03)) wl = 0.03;
+            if (wl > 0.15) wl = 0.15;
+            if (wl > 0.5 * A.length()) wl = 0.5 * A.length();
+            if (! (wr >= 0.03)) wr = 0.03;
+            if (wr > 0.15) wr = 0.15;
+            if (wr > 0.5 * B.length()) wr = 0.5 * B.length();
+            if (wl > 0.0)
+                for (size_t j = la + 1; j-- > first[k] && pts[j].time >= tb - wl;)
+                    mapped[j] = (float) ((double) mapped[j] + 0.5 * delta * smooth ((pts[j].time - (tb - wl)) / wl));
+            if (wr > 0.0)
+                for (size_t j = fb; j < first[k + 2] && pts[j].time <= tb + wr; ++j)
+                    mapped[j] = (float) ((double) mapped[j] - 0.5 * delta * smooth (((tb + wr) - pts[j].time) / wr));
+        }
+    }
+    bool pending = false;
+    double prevT = 0.0;
+    for (size_t i = 0; i < pts.size(); ++i)
+    {
+        if (brk[i]) pending = true;
+        if (pts[i].time < t0 || pts[i].time > t1) { if (pts[i].time < t0) pending = false; prevT = pts[i].time; continue; }
+        if (pending && ! out.empty())
+            out.push_back ({ 0.5 * (prevT + pts[i].time), std::numeric_limits<float>::quiet_NaN(), 0.0f });
+        pending = false;
+        out.push_back ({ pts[i].time, mapped[i], pts[i].amp });
+        prevT = pts[i].time;
+    }
+}
+
 uint32_t NoteSession::split (uint32_t id, double time)
 {
     Note* nt = find (id);
@@ -1700,6 +2093,8 @@ void NoteSession::clear()
 //   | var nWaveRuns | per run: svar (firstBin - previous run's end), var nBins, 2 x nBins
 //     level codes (min, max)
 //   | u8 dirty, f64 d0, f64 d1
+//  v3: v2 followed by f32 detail (0..1, the note separation detail the notes were made with).
+//  v2 sessions load with the default detail (SegmentationConfig::detail), notes as stored.
 //  v1: frames without ampCode; notes: id, voice, start, end, centre, edited, f32 flatten,
 //  state, points; no waveform. Loaded with modScale = driftScale = 1 - flatten and the
 //  analysis recomputed.
@@ -1801,6 +2196,7 @@ std::string NoteSession::serialize() const
         }
     }
     w.u8 (0); w.f64 (0.0); w.f64 (0.0);
+    w.f32 (cfg_.detail);
     return std::move (w.s);
 }
 
@@ -1809,8 +2205,8 @@ bool NoteSession::deserialize (const std::string& data)
     Reader r { (const unsigned char*) data.data(), (const unsigned char*) data.data() + data.size() };
     for (char c : kMagic) if (r.u8() != (uint8_t) c) return false;
     const uint8_t ver = r.u8();
-    if ((ver != 1 && ver != 2) || ! r.ok) return false;
-    const bool v2 = ver == 2;
+    if ((ver < 1 || ver > 3) || ! r.ok) return false;
+    const bool v2 = ver >= 2;   // v3 = v2 + detail
     const uint64_t nF = r.var();
     if (! r.ok || nF > data.size()) return false;
     std::vector<CaptureFrame> fr ((size_t) nF);
@@ -1923,6 +2319,12 @@ bool NoteSession::deserialize (const std::string& data)
     }
     const uint8_t dirty = r.u8();
     const double d0 = r.f64(), d1 = r.f64();
+    float detail = SegmentationConfig {}.detail;
+    if (ver >= 3)
+    {
+        detail = r.f32();
+        if (! (detail >= 0.0f && detail <= 1.0f)) return false;
+    }
     if (! r.ok) return false;
     {
         std::vector<uint32_t> ids;
@@ -1934,6 +2336,7 @@ bool NoteSession::deserialize (const std::string& data)
     notes_ = std::move (nts);
     nextId_ = (uint32_t) nextId;
     dirty_ = dirty != 0; dirty0_ = d0; dirty1_ = d1;
+    cfg_.detail = detail;
     takeOpen_ = false;
     wave_.clear(); waveValid_ = 0; waveTakeOpen_ = false;
     for (const Run& rn : runs) writeWave (rn.k0, rn.k0 + (int64_t) rn.n - 1, (const int8_t*) data.data() + rn.off);

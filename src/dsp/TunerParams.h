@@ -31,11 +31,17 @@ struct TunerParams
     // Manual editor hooks. nullptr when the host transport is stopped (live input).
     PitchHooks* hooks = nullptr;
     double blockStartTime = 0.0;   // host timeline seconds of the first input sample of this block
-    float manualRetuneMs = 5.0f;   // smoothing applied when an override target is active
+    float manualRetuneMs = 5.0f;   // smoothing (ms, 0 = instant) when an override target is active; overrides skip
+                                   // amount / tolerance / flex / humanize / vibrato, transpose still applies
 
     // Allowed pitch classes (0 = C ... 11 = B). Built from key + scale by the plugin.
     std::array<bool, 12> pitchClassMask { true, true, true, true, true, true,
                                           true, true, true, true, true, true };
+
+    // Auto-Tune "Bypass" scale notes: pitches whose nearest candidate is a bypassed pitch class
+    // pass through uncorrected (notes that are neither in the mask nor bypassed are "Remove":
+    // they get retuned to the nearest allowed note). Ignored while MIDI targets are held.
+    std::array<bool, 12> pitchClassBypass {};
 
     // When useMidiTargets is true and at least one entry of midiNotesHeld is true,
     // targets are restricted to the held MIDI notes (any octave if midiAnyOctave).
@@ -43,9 +49,38 @@ struct TunerParams
     bool midiAnyOctave = true;
     std::array<bool, 128> midiNotesHeld {};
 
-    float retuneMs = 20.0f;          // 0 = hard/robotic snap, larger = slower, more natural
-    float amount = 1.0f;             // 0..1 correction strength (0 = bypass correction)
-    float humanizeCents = 0.0f;      // notes within this many cents of target are left alone
+    float retuneMs = 20.0f;          // ms, one-pole time constant of the correction; 0 = perfectly flat "robot" snap
+    float amount = 1.0f;             // 0..1 correction strength (fraction of the distance to the target)
+    float toleranceCents = 0.0f;     // 0..100 cents: notes whose CENTRE (not instantaneous pitch) is within this of the target are left alone
+
+    // ---- Auto-Tune Pro style shaping (all applied per voice by polytune::VoiceCorrector) ----
+    // Humanize 0..1 (Auto-Tune "Humanize"): short notes still snap at retuneMs, but the longer
+    // a note is held the slower the correction gets (up to ~retuneMs + 400 ms at 1.0), and the
+    // correction follows the note's CENTRE so the singer's own drift and vibrato survive.
+    float humanize = 0.0f;
+    // Flex-Tune 0..1 (Auto-Tune "Flex-Tune"): 0 = off (always correct). Otherwise the note
+    // centre is fully corrected within Z = 8 + 92*(1-flex)^2 cents of the target, the correction
+    // fades out (raised cosine) between Z and 2Z, and beyond 2Z the pitch passes through, so
+    // scoops, bends and falls survive. flex 1.0 -> Z = 8 cents.
+    float flexTune = 0.0f;
+    // Natural Vibrato, dB (-12..+12; Auto-Tune "Natural Vibrato"): scales the deviation of the
+    // corrected pitch around its own centre by 10^(dB/20) (clamped to x0..x4): 0 dB = unchanged,
+    // -12 dB = x0.25, +12 dB = x4. Not applied to manual overrides.
+    float naturalVibratoDb = 0.0f;
+    // Scale Detune, cents (-100..+100): moves the whole target grid (e.g. tune to a detuned band).
+    float scaleDetuneCents = 0.0f;
+    // Onset grace, ms (0..200): hold correction off for this long after a note starts so scoops
+    // stay, then fade it in over 30 ms. Set from Humanize by the plugin (0 when Humanize = 0).
+    float onsetGraceMs = 0.0f;
+
+    // Create Vibrato (Auto-Tune "Classic" vibrato generator), added to the corrected pitch.
+    int   vibratoShape = 0;          // 0 = none, 1 = sine, 2 = square (soft edges), 3 = sawtooth (rise 85 %, smooth fall 15 %)
+    float vibratoRateHz = 5.5f;      // 0.1..10
+    float vibratoDepthCents = 0.0f;  // 0..100 pitch depth (peak)
+    float vibratoDelayMs = 300.0f;   // time after note onset before vibrato starts (0..2000)
+    float vibratoOnsetMs = 300.0f;   // fade-in time once it starts (0..2000)
+    float vibratoVariation = 0.0f;   // 0..1 slow random variation: rate +-30 %, depth +-50 % at 1.0
+    float vibratoAmpPercent = 0.0f;  // 0..100 tremolo synced to the vibrato: gain 1 - A*env*(1-wave)/2, never > 1
     float transposeSemis = 0.0f;     // global pitch shift applied after correction
     float referenceA4 = 440.0f;      // tuning reference
 
@@ -71,6 +106,7 @@ inline float targetMidiFor (float midiIn, const TunerParams& p)
 
     int best = -1000;
     float bestDist = 1.0e9f;
+    bool bestBypass = false;
 
     bool anyMidi = false;
     if (p.useMidiTargets)
@@ -79,7 +115,7 @@ inline float targetMidiFor (float midiIn, const TunerParams& p)
     const int centre = (int) std::lround (midiIn);
     for (int n = centre - 12; n <= centre + 12; ++n)
     {
-        bool allowed;
+        bool allowed = false;
         if (anyMidi)
         {
             if (p.midiAnyOctave)
@@ -91,17 +127,24 @@ inline float targetMidiFor (float midiIn, const TunerParams& p)
             else
                 allowed = (n >= 0 && n < 128) && p.midiNotesHeld[(size_t) n];
         }
-        else
-            allowed = p.pitchClassMask[(size_t) (((n % 12) + 12) % 12)];
+        bool bypass = false;
+        if (! anyMidi)
+        {
+            const size_t pc = (size_t) (((n % 12) + 12) % 12);
+            allowed = p.pitchClassMask[pc];
+            bypass = ! allowed && p.pitchClassBypass[pc];
+        }
 
-        if (! allowed) continue;
-        const float d = std::abs ((float) n - midiIn);
-        if (d < bestDist) { bestDist = d; best = n; }
+        if (! allowed && ! bypass) continue;
+        const float d = std::abs ((float) n + p.scaleDetuneCents * 0.01f - midiIn);
+        if (d < bestDist) { bestDist = d; best = n; bestBypass = bypass; }
+        // (best is a semitone index; the detuned target is best + scaleDetuneCents/100)
     }
 
-    if (best == -1000) return midiIn; // nothing allowed nearby, leave untouched
-    if (bestDist * 100.0f <= p.humanizeCents) return midiIn;
-    return midiIn + p.amount * ((float) best - midiIn);
+    if (best == -1000 || bestBypass) return midiIn; // nothing allowed nearby, or a bypassed note: leave untouched
+    if (bestDist * 100.0f <= p.toleranceCents) return midiIn;
+    const float tgt = (float) best + p.scaleDetuneCents * 0.01f;
+    return midiIn + p.amount * (tgt - midiIn);
 }
 
 // One-pole smoothing coefficient for a retune time constant, evaluated at a given update rate.
@@ -122,6 +165,11 @@ public:
     virtual int latencySamples() const = 0;
     // Most recent detected pitches (MIDI, NaN if none) and their targets, for the GUI meter.
     virtual int  getDetected (float* detectedMidi, float* targetMidi, int maxCount) const = 0;
+    // Largest |output sample| written by process() since the previous call (the value is reset by
+    // the call). Lock-free; may be called from any thread. Engines never clip or limit their output:
+    // pitch shifting changes the crest factor (up to ~+2 dB on transients / formant-shifted material
+    // at 0 dBFS input), so the host / plugin decides whether a clip guard is needed.
+    virtual float takeOutputPeak() noexcept { return 0.0f; }
 };
 
 } // namespace polytune
