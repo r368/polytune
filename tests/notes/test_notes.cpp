@@ -22,14 +22,19 @@ using namespace polytune::notes;
 // ---- allocation tracking on the "audio" thread ------------------------------------------
 static thread_local bool tlAudio = false;
 static std::atomic<long> gAudioAllocs { 0 };
-__attribute__ ((noinline)) void* operator new (std::size_t n)
+#if defined(_MSC_VER)
+ #define PT_NOINLINE __declspec(noinline)
+#else
+ #define PT_NOINLINE __attribute__ ((noinline))
+#endif
+PT_NOINLINE void* operator new (std::size_t n)
 {
     if (tlAudio) gAudioAllocs.fetch_add (1, std::memory_order_relaxed);
     if (void* p = std::malloc (n ? n : 1)) return p;
     throw std::bad_alloc();
 }
-__attribute__ ((noinline)) void operator delete (void* p) noexcept { std::free (p); }
-__attribute__ ((noinline)) void operator delete (void* p, std::size_t) noexcept { std::free (p); }
+PT_NOINLINE void operator delete (void* p) noexcept { std::free (p); }
+PT_NOINLINE void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 
 static int gFail = 0, gPass = 0;
 #define CHECK(cond, ...) do { if (cond) ++gPass; else { ++gFail; std::printf ("  FAIL %s:%d: %s  ", __FILE__, __LINE__, #cond); std::printf (__VA_ARGS__); std::printf ("\n"); } } while (0)
