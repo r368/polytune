@@ -1,0 +1,7 @@
+build*/
+tests/*/out/
+tests/mono/test_mono
+tests/poly/test_poly
+tests/notes/test_notes
+tests/notes/test_notes_tsan
+.DS_Store

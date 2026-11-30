@@ -1,0 +1,189 @@
+// End-to-end test of the PolyTune plugin processor: auto-tune, capture, note edit override,
+// state save/load, and editor screenshots.
+#include "../../src/plugin/PluginProcessor.h"
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include "../../src/plugin/NoteEditor.h"
+#include <cstdio>
+
+struct FakePlayHead : juce::AudioPlayHead
+{
+    double time = 0.0; bool playing = true;
+    juce::Optional<PositionInfo> getPosition() const override
+    {
+        PositionInfo p; p.setIsPlaying (playing); p.setTimeInSeconds (time);
+        p.setTimeInSamples ((juce::int64) (time * 48000.0));
+        return p;
+    }
+};
+
+static void setParam (PolyTuneProcessor& p, const char* id, float plain)
+{
+    auto* prm = p.apvts.getParameter (id);
+    prm->setValueNotifyingHost (prm->convertTo0to1 (plain));
+}
+
+// Synth: a chord whose top note changes each second, each note detuned, 8 harmonics.
+static float synth (double t, int ch)
+{
+    (void) ch;
+    const double melody[] = { 69.3, 70.75, 77.2, 80.7 };   // A4+30c, B4-25c, F5+20c, A5-30c (clear of the chord's harmonics)
+    const int seg = juce::jlimit (0, 3, (int) t);
+    const double notes[] = { 48.0 + 0.4, 55.0 - 0.35, melody[seg] };          // C3+40c, G3-35c, melody
+    double s = 0.0;
+    for (double m : notes)
+    {
+        const double f = 440.0 * std::pow (2.0, (m - 69.0) / 12.0);
+        for (int k = 1; k <= 8; ++k) s += std::sin (2.0 * juce::MathConstants<double>::pi * f * k * t) / (k * 1.0);
+    }
+    return (float) (0.08 * s);
+}
+
+static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juce::AudioBuffer<float>* record)
+{
+    const int block = 512; const double fs = 48000.0;
+    juce::AudioBuffer<float> buf (2, block); juce::MidiBuffer midi;
+    const int blocks = (int) (seconds * fs / block);
+    if (record) record->setSize (2, blocks * block);
+    for (int b = 0; b < blocks; ++b)
+    {
+        ph.time = b * block / fs;
+        for (int i = 0; i < block; ++i)
+        {
+            const float v = synth (ph.time + i / fs, 0);
+            buf.setSample (0, i, v); buf.setSample (1, i, v);
+        }
+        p.processBlock (buf, midi);
+        if (record) for (int ch = 0; ch < 2; ++ch) record->copyFrom (ch, b * block, buf, ch, 0, block);
+        if (b % 4 == 0) { std::lock_guard<std::mutex> l (p.sessionMutex); p.noteHooks.pump(); }
+    }
+    std::lock_guard<std::mutex> l (p.sessionMutex);
+    p.noteHooks.pump (true);
+}
+
+static void writeWav (const juce::AudioBuffer<float>& b, const juce::File& f)
+{
+    f.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::OutputStream> os (f.createOutputStream().release());
+    if (auto* w = wav.createWriterFor (os.get(), 48000.0, 2, 24, {}, 0)) { os.release(); std::unique_ptr<juce::AudioFormatWriter> ww (w); ww->writeFromAudioSampleBuffer (b, 0, b.getNumSamples()); }
+}
+
+// Estimate the strongest pitch in [loHz, hiHz] in a window, via FFT with parabolic interpolation.
+static float pitchIn (const juce::AudioBuffer<float>& b, double t0, float loHz, float hiHz)
+{
+    const int order = 15, n = 1 << order; juce::dsp::FFT fft (order);
+    std::vector<float> d ((size_t) n * 2, 0.0f);
+    const int s0 = (int) (t0 * 48000.0);
+    for (int i = 0; i < n && s0 + i < b.getNumSamples(); ++i)
+        d[(size_t) i] = b.getSample (0, s0 + i) * (0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * i / n));
+    fft.performFrequencyOnlyForwardTransform (d.data());
+    const float binHz = 48000.0f / n; int best = 0; float bv = 0;
+    for (int k = (int) (loHz / binHz); k < (int) (hiHz / binHz); ++k) if (d[(size_t) k] > bv) { bv = d[(size_t) k]; best = k; }
+    const float a = d[(size_t) best - 1], c = d[(size_t) best], e = d[(size_t) best + 1];
+    const float off = 0.5f * (a - e) / (a - 2 * c + e);
+    return 69.0f + 12.0f * std::log2 ((best + off) * binHz / 440.0f);
+}
+
+static void snapshot (juce::Component& c, const juce::File& f)
+{
+    auto img = c.createComponentSnapshot (c.getLocalBounds(), true, 1.0f);
+    f.deleteFile();
+    juce::FileOutputStream os (f); juce::PNGImageFormat png; png.writeImageToStream (img, os);
+}
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    int failures = 0;
+    auto check = [&failures] (bool ok, const juce::String& what) { std::printf ("%s  %s\n", ok ? "PASS" : "FAIL", what.toRawUTF8()); if (! ok) ++failures; };
+    const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile ("out");
+    out.createDirectory();
+
+    std::unique_ptr<PolyTuneProcessor> p (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    FakePlayHead ph; p->setPlayHead (&ph);
+    setParam (*p, "mode", 1); setParam (*p, "key", 0); setParam (*p, "scale", 1); setParam (*p, "retune", 0);
+    p->prepareToPlay (48000.0, 512);
+    const double lat = p->getLatencySamples() / 48000.0;
+    std::printf ("latency %d samples\n", p->getLatencySamples());
+
+    // Pass 1: auto-tune only, capture armed.
+    p->noteHooks.captureArmed = true;
+    juce::AudioBuffer<float> pass1; runPass (*p, ph, 4.0, &pass1);
+    p->noteHooks.captureArmed = false;
+    writeWav (pass1, out.getChildFile ("pass1_autotune.wav"));
+
+    const float c3 = pitchIn (pass1, 1.2 + lat, 120, 140), top0 = pitchIn (pass1, 0.2 + lat, 430, 450);
+    std::printf ("pass1: C3 voice %.3f, melody note 1 %.3f\n", c3, top0);
+    check (std::abs (c3 - 48.0f) < 0.1f, "auto-tune pulls C3+40c to C3");
+    { const float b4 = pitchIn (pass1, 1.3 + lat, 480, 505); std::printf ("pass1: B4 note %.3f\n", b4);
+      check (std::abs (b4 - 71.0f) < 0.1f, "auto-tune pulls B4-25c to B4"); }
+    check (std::abs (top0 - 69.0f) < 0.1f, "auto-tune pulls A4+30c to A4");
+
+    size_t nNotes; uint32_t editId = 0;
+    {
+        std::lock_guard<std::mutex> l (p->sessionMutex);
+        auto& s = p->noteHooks.session();
+        nNotes = s.notes().size();
+        { int hist[9] = {0}; for (auto& f : s.frames()) hist[juce::jlimit(0,8,f.count)]++;
+          std::printf ("frames %d, by count: 0:%d 1:%d 2:%d 3:%d 4:%d\n", (int) s.frames().size(), hist[0],hist[1],hist[2],hist[3],hist[4]);
+        for (auto& n : s.notes())
+        {
+            std::printf ("  note v%d %.3f-%.3f centre %.2f\n", n.voice, n.start, n.end, n.originalCentre);
+            if (n.start < 1.3 && n.end > 1.7 && n.originalCentre > 70 && n.originalCentre < 72) editId = n.id; // the B4 melody note
+        }
+        check (editId != 0, "captured the B4 melody note");
+        if (editId) s.setEditedPitch (editId, 73.0f); // move B4 -> C#5 manually (out of key on purpose)
+        s.publish();
+    }
+    check (nNotes >= 6, "captured at least 6 notes (2 held + 4 melody), got " + juce::String ((int) nNotes));
+
+    // Pass 2: the manual edit must override the auto-tune for that note only.
+    juce::AudioBuffer<float> pass2; runPass (*p, ph, 4.0, &pass2);
+    writeWav (pass2, out.getChildFile ("pass2_manual_edit.wav"));
+    const float edited = pitchIn (pass2, 1.3 + lat, 545, 565);
+    const float stillAuto = pitchIn (pass2, 2.3 + lat, 685, 712);
+    const float c3b = pitchIn (pass2, 1.2 + lat, 120, 140);
+    std::printf ("pass2: edited %.3f (want 73), next melody %.3f (want 77), C3 %.3f\n", edited, stillAuto, c3b);
+    check (std::abs (edited - 73.0f) < 0.15f, "manual edit moved B4 to C#5, overriding the key");
+    check (std::abs (stillAuto - 77.0f) < 0.15f, "neighbouring note still auto-tuned to F5");
+    check (std::abs (c3b - 48.0f) < 0.15f, "held chord note still auto-tuned");
+
+    // State save/load.
+    juce::MemoryBlock state; p->getStateInformation (state);
+    std::unique_ptr<PolyTuneProcessor> p2 (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    p2->setStateInformation (state.getData(), (int) state.getSize());
+    {
+        std::lock_guard<std::mutex> l (p2->sessionMutex);
+        auto& s = p2->noteHooks.session();
+        const auto* n = s.findNote (editId);
+        check (s.notes().size() == nNotes && n && std::abs (n->editedPitch - 73.0f) < 1e-3f, "state save/load keeps notes and edits");
+    }
+    check ((int) p2->apvts.getRawParameterValue ("mode")->load() == 1, "state keeps parameters");
+
+    // Mono mode sanity.
+    setParam (*p, "mode", 0);
+    juce::AudioBuffer<float> pass3; runPass (*p, ph, 1.0, &pass3);
+    check (p->getLatencySamples() < 2000, "mono mode switches to low latency (" + juce::String (p->getLatencySamples()) + ")");
+    setParam (*p, "mode", 1);
+
+    // Editor screenshots.
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        ed->setSize (980, 640);
+        snapshot (*ed, out.getChildFile ("editor_auto.png"));
+        for (auto* c : ed->getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c))
+                if (b->getButtonText() == "NOTE EDITOR") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
+        for (auto* c : ed->getChildren())
+            if (auto* np = dynamic_cast<NoteEditorPanel*> (c))
+                for (auto* cc : np->getChildren())
+                    if (auto* b = dynamic_cast<juce::TextButton*> (cc))
+                        if (b->getButtonText() == "FIT") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
+        snapshot (*ed, out.getChildFile ("editor_notes.png"));
+    }
+
+    std::printf ("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);
+    p->releaseResources();
+    return failures == 0 ? 0 : 1;
+}
