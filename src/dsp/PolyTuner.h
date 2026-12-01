@@ -15,6 +15,21 @@
 //     as one gain per spectral peak, with per-voice loudness normalisation
 //   * no clipping / limiting; takeOutputPeak() reports the output peak
 //
+// Live features (TunerParams):
+//   * breathProtect: each frame is classified (polytune::classifyNoise) from its spectral flatness
+//     and centroid (100 Hz .. Nyquist), level and zero-crossing rate; a frame without any confirmed
+//     voice that is classified as breath / sibilant is resynthesised from the unmodified input
+//     spectrum (times the Breath Level / De-ess gain), so a protected burst leaves the engine as the
+//     delayed input (bit-similar); overlap-add crossfades the boundaries over the window length.
+//   * octaveGuard: a new pitch an octave (or two) away from an established voice must clearly beat
+//     the voice's own pitch: a higher octave is rejected while the voice's pitch scores >= 60 % of it
+//     and the voice's fundamental is weak (< 50 % of the new pitch's: weak fundamental, strong 2nd
+//     harmonic); a lower octave is rejected while its odd partials are weak (< 45 % of its score) or
+//     the voice's pitch scores >= 60 % of it; a candidate an octave below a voice already found in the
+//     frame with a fundamental < 50 % of that voice's is its subharmonic (fry) and joins that voice.
+//     Octave chords (both fundamentals strong) are kept as two voices.
+//   * getConfidence(): per voice, the amplitude-weighted frequency consistency of its partials (0..1).
+//
 // Real-time safe: all buffers are allocated in prepare(); process() does no allocation,
 // takes no locks, and works sample by sample internally, so the output is identical for
 // any host block size. Latency is exactly fftSize - 1 samples.
@@ -124,6 +139,8 @@ public:
         otherNorm_ = 1.0f; envValid_ = false;
         for (auto& b : normLive_) b = false;
         onset_ = false; prevEnergy_ = 0.0;
+        noiseKind_ = 0; noiseAtomic_.store (0, std::memory_order_relaxed);
+        for (auto& c : guiConf_) c.store (0.0f, std::memory_order_relaxed);
         guiCount_.store (0, std::memory_order_relaxed);
         for (int i = 0; i < kMaxVoices; ++i)
         {
@@ -163,6 +180,14 @@ public:
     int latencySamples() const override { return N_ > 0 ? N_ - 1 : latencyFor (44100.0, quality_); }
 
     float takeOutputPeak() noexcept override { return peakAtomic_.exchange (0.0f, std::memory_order_relaxed); }
+
+    int getConfidence (float* conf, int maxCount) const override
+    {
+        const int n = std::min (guiCount_.load (std::memory_order_relaxed), std::min (maxCount, kMaxVoices));
+        for (int i = 0; i < n && conf != nullptr; ++i) conf[i] = guiConf_[(size_t) i].load (std::memory_order_relaxed);
+        return conf != nullptr ? n : 0;
+    }
+    int noiseClass() const override { return noiseAtomic_.load (std::memory_order_relaxed); }
 
     int getDetected (float* detectedMidi, float* targetMidi, int maxCount) const override
     {
@@ -216,6 +241,7 @@ private:
         float ampGain = 1.0f;    // created-vibrato tremolo gain for this voice
         float noteGain = 1.0f, noteInvPhi = 1.0f;   // note editor: per-note gain / 2^(-formant/12) (PitchHooks::noteExtras)
         float dphi = 0.0f;       // accumulated output - input phase of the fundamental (wrapped)
+        float conf = 0.0f;       // detection confidence (GUI)
     };
 
     struct Detection
@@ -223,6 +249,9 @@ private:
         float f0 = 0.0f, score = 0.0f;
         int hitStart = 0, hitCount = 0;
         int voice = -1;
+        float conf = 0.0f;
+        float a1 = 0.0f;        // amplitude of the 1st partial (octave guard)
+        bool subharm = false;   // octave guard: this voice carries a suppressed subharmonic (fry)
     };
 
     struct Cand
@@ -230,6 +259,7 @@ private:
         float f0 = 0.0f, score = -1.0f;
         int n = 0;
         bool prior = false;     // continues an established voice
+        float odd = 0.0f, even = 0.0f;  // score of odd / even partials (octave guard)
         int idx[kMaxHarm] {};   // index into elig_
         int k[kMaxHarm] {};
     };
@@ -289,6 +319,38 @@ private:
             onset_ = e > 0.0 && fl > 0.12 * e && e > 1.25 * prevEnergy_;
             prevEnergy_ = e;
         }
+        // breath / sibilant features: spectral flatness and centroid above 100 Hz, level, zero crossings
+        float featDb = -200.0f, featCentroid = 0.0f, featFlat = 0.0f, featZcr = 0.0f;
+        {
+            const int k0 = std::max (1, (int) std::ceil (100.0f / binHz_));
+            double sp = 0.0, sfp = 0.0, slog = 0.0, eAll = 0.0;
+            int cnt = 0;
+            for (int k = 0; k <= H; ++k)
+            {
+                const double pw = (double) mag_[(size_t) k] * mag_[(size_t) k];
+                eAll += (k == 0 || k == H) ? pw : 2.0 * pw;
+                if (k < k0) continue;
+                sp += pw; sfp += pw * (double) k; slog += std::log (pw + 1.0e-30); ++cnt;
+            }
+            // Parseval: sum (x w)^2 = eAll / N; sum w^2 = 3 N / 8 for the periodic Hann
+            const double ms = eAll / (double) N / (0.375 * (double) N);
+            featDb = (float) (10.0 * std::log10 (ms + 1.0e-20));
+            if (sp > 1.0e-30 && cnt > 0)
+            {
+                featCentroid = (float) (sfp / sp) * binHz_;
+                featFlat = (float) (std::exp (slog / (double) cnt) / (sp / (double) cnt));
+            }
+            int zc = 0;
+            const int L = N / 2;
+            float prev = inRing_[(size_t) ((inPos_ - L - 1) & mask_)];
+            for (int j = 0; j < L; ++j)
+            {
+                const float x = inRing_[(size_t) ((inPos_ - L + j) & mask_)];
+                if ((x >= 0.0f) != (prev >= 0.0f)) ++zc;
+                prev = x;
+            }
+            featZcr = (float) zc / (float) L;
+        }
         const float ampScale = 4.0f / (float) N;
         const float silentFloor = 1.0e-7f; // ~ -140 dBFS
         int nPeaks = 0;
@@ -302,6 +364,14 @@ private:
         if (nPeaks > 0) nDet = estimatePitches (p, nPeaks, maxV);
         curNDet_ = nDet;
         trackVoices (p, nDet, maxV);
+        {
+            bool periodic = false;
+            for (const auto& V : voices_) periodic = periodic || (V.active && V.confirmed && V.seen);
+            const int kind = classifyNoise (periodic, featDb, featCentroid, featFlat, featZcr);
+            noiseAtomic_.store (kind, std::memory_order_relaxed);
+            noiseKind_ = p.breathProtect ? kind : 0;
+            noiseCentroid_ = featCentroid;
+        }
         if (p.hooks != nullptr)
         {
             float dm[kMaxVoices], da[kMaxVoices];
@@ -390,6 +460,12 @@ private:
                 const float r = P.voice >= 0 ? voices_[(size_t) P.voice].ratio : baseRatio;
                 synthRegion (P, r, peakGain_[(size_t) pk] * vg[P.voice >= 0 ? P.voice : kMaxVoices], P.voice >= 0 ? &voices_[(size_t) P.voice] : nullptr);
             }
+        }
+        if (noiseKind_ != 0)
+        {
+            // protected breath / sibilant: the unmodified input spectrum (times its gain)
+            const float g = noiseGainFor (noiseKind_, noiseCentroid_, p);
+            for (int k = 0; k <= H; ++k) { outRe_[(size_t) k] = re_[(size_t) k] * g; outIm_[(size_t) k] = im_[(size_t) k] * g; }
         }
         outIm_[0] = 0.0f; outIm_[(size_t) H] = 0.0f;
         for (int k = 0; k <= H; ++k)
@@ -603,6 +679,12 @@ private:
             }
 
             if (best.score <= 0.0f) break;
+            if (p.octaveGuard && ! best.prior && octaveGuard (best, nDet))
+            {
+                // subharmonic of a voice already found in this frame: its partials follow that voice
+                for (int h = 0; h < best.n; ++h) eligUsed_[(size_t) best.idx[h]] = 1;
+                continue;
+            }
             if (firstScore == 0.0f) firstScore = best.score;
             else if (best.score < stopFrac * firstScore) break;
 
@@ -632,7 +714,19 @@ private:
 #endif
 
             Detection& D = det_[(size_t) nDet];
-            D.f0 = f0; D.score = best.score; D.hitStart = hitPos; D.hitCount = 0; D.voice = -1;
+            D.f0 = f0; D.score = best.score; D.hitStart = hitPos; D.hitCount = 0; D.voice = -1; D.subharm = false;
+            {
+                float wcs = 0.0f, was = 0.0f;
+                for (int h = 0; h < best.n; ++h)
+                {
+                    const Peak& P = peaks_[(size_t) elig_[(size_t) best.idx[h]]];
+                    wcs += P.amp * P.cons * P.iso; was += P.amp;
+                }
+                float cf = was > 0.0f ? wcs / was : 0.0f;
+                if (best.n < 3) cf *= 0.5f + 0.25f * (float) best.n;
+                D.conf = cf < 0.0f ? 0.0f : (cf > 1.0f ? 1.0f : cf);
+                D.a1 = firstPartialAmp (best);
+            }
             // mark every partial of this f0 up to fTop as used
             const int Kall = (int) (fTop_ / f0);
             for (int k = 1; k <= Kall; ++k)
@@ -652,6 +746,65 @@ private:
             ++nDet;
         }
         return nDet;
+    }
+
+    float firstPartialAmp (const Cand& c) const noexcept
+    {
+        for (int h = 0; h < c.n; ++h) if (c.k[h] == 1) return peaks_[(size_t) elig_[(size_t) c.idx[h]]].amp;
+        return 0.0f;
+    }
+
+    // Octave guard (see the header): may replace `best` by the continuation of an established voice
+    // whose pitch is an octave (or two) away from it.
+    // Returns true when `best` is a subharmonic of a voice already detected in this frame (fry /
+    // alternating periods), which must not become a voice of its own.
+    bool octaveGuard (Cand& best, int nDet) noexcept
+    {
+        for (int v = 0; v < kMaxVoices; ++v)
+        {
+            const Voice& V = voices_[(size_t) v];
+            if (! V.active || ! V.confirmed || ! (V.f0 > 0.0f)) continue;
+            const float q = std::log2 (best.f0 / V.f0);
+            const float k = std::round (q);
+            if (k == 0.0f || std::fabs (q - k) > 0.05f) continue;
+            if (k < 0.0f)
+                for (int d = 0; d < nDet; ++d)
+                {
+                    // a candidate an octave below a voice found in this frame, whose fundamental is much
+                    // weaker than that voice's (< 50 %): its subharmonic (fry / alternating periods), not
+                    // a note of its own (a real lower-octave chord note has a strong fundamental)
+                    const Detection& U = det_[(size_t) d];
+                    if (std::fabs (std::log2 (U.f0 / V.f0)) < 0.03f && firstPartialAmp (best) < 0.5f * U.a1)
+                    { det_[(size_t) d].subharm = true; return true; }
+                }
+            Cand c;
+            evalCandidate (V.f0, c, true);
+            const float old = c.score > 0.0f ? c.score * 1.15f : 0.0f;
+            bool keepOld = old >= 0.6f * best.score;
+            if (k > 0.0f && keepOld)
+            {
+                // the voice's own fundamental is still strong (>= 50 % of the new pitch's): a real note an
+                // octave above it (octave chord), not a weak-fundamental octave error
+                const int e = findNearest (V.f0, tolTight (V.f0));
+                const float aOld = e >= 0 ? peaks_[(size_t) elig_[(size_t) e]].amp : 0.0f;
+                if (aOld >= 0.5f * firstPartialAmp (best)) keepOld = false;
+            }
+            if (k > 0.0f && ! keepOld) continue;   // higher octave clearly better: a real leap up
+            if (k < 0.0f && ! keepOld)
+            {
+                // lower octave: real only if its odd partials (absent from the old pitch) are strong
+                const float tot = best.odd + best.even;
+                keepOld = tot > 0.0f && best.odd < 0.45f * tot && old > 0.0f;
+            }
+            if (keepOld)
+            {
+                c.prior = true;
+                c.score = old;
+                best = c;
+                return false;
+            }
+        }
+        return false;
     }
 
     // Time-domain RMS of one detected voice from the partials assigned to it (detHits_).
@@ -778,6 +931,7 @@ private:
         else if (a1 < 0.08f * amax) score *= 0.6f;                 // very weak fundamental
         if (c.n >= 3 && odd < 0.5f * even) score *= std::max (0.15f, 2.0f * odd / even); // subharmonic
         c.score = score;
+        c.odd = odd; c.even = even;
     }
 
     // Weighted median of f_k / k (weights amp * reliability), then the weighted LS fit over the
@@ -851,6 +1005,7 @@ private:
                 V.midi = std::fabs (V.hist[2] - med) < 0.25f ? V.hist[2] : med;
             }
             if (V.age >= 3) V.confirmed = true;
+            V.conf = det_[(size_t) bdI].conf;
             det_[(size_t) bdI].voice = bv;
         }
         // births
@@ -865,6 +1020,7 @@ private:
             V.active = true; V.seen = true; V.age = 1;
             V.f0 = det_[(size_t) d].f0; V.midi = hzToMidi (V.f0, p.referenceA4);
             V.hist[0] = V.hist[1] = V.hist[2] = V.midi;
+            V.conf = det_[(size_t) d].conf;
             det_[(size_t) d].voice = slot;
         }
         // deaths (and keep at most maxV voices alive)
@@ -931,6 +1087,9 @@ private:
         for (int v = 0; v < kMaxVoices; ++v)
             if (voices_[(size_t) v].active && voices_[(size_t) v].confirmed && voices_[(size_t) v].f0 > 0.0f) act[nAct++] = v;
         if (nAct == 0) return;
+        bool half[kMaxVoices] {};
+        for (int d = 0; d < kMaxVoices && d < curNDet_; ++d)
+            if (det_[(size_t) d].subharm && det_[(size_t) d].voice >= 0) half[det_[(size_t) d].voice] = true;
         for (int i = 0; i < nPeaks; ++i)
         {
             Peak& P = peaks_[(size_t) i];
@@ -941,7 +1100,9 @@ private:
                 const float f0 = voices_[(size_t) act[a]].f0;
                 const float q = P.freqHz / f0;
                 if (q < 0.75f) continue;
-                const float d = std::fabs (q - std::round (q));
+                // a suppressed subharmonic (octave guard, fry): half-integer multiples follow the voice
+                const float d = half[act[a]] ? std::fabs (2.0f * q - std::round (2.0f * q))
+                                             : std::fabs (q - std::round (q));
                 if (d < bd) { bd = d; bv = act[a]; }
             }
             P.voice = bv;
@@ -1179,10 +1340,12 @@ private:
             if (! V.active || ! V.confirmed) continue;
             guiDet_[(size_t) n].store (V.midi, std::memory_order_relaxed);
             guiTgt_[(size_t) n].store (V.target, std::memory_order_relaxed);
+            guiConf_[(size_t) n].store (V.seen ? V.conf : 0.0f, std::memory_order_relaxed);
             ++n;
         }
         for (int i = n; i < kMaxVoices; ++i)
         {
+            guiConf_[(size_t) i].store (0.0f, std::memory_order_relaxed);
             guiDet_[(size_t) i].store (NAN, std::memory_order_relaxed);
             guiTgt_[(size_t) i].store (NAN, std::memory_order_relaxed);
         }
@@ -1224,7 +1387,10 @@ private:
 
     std::atomic<int> guiCount_ { 0 };
     std::atomic<float> peakAtomic_ { 0.0f };
-    std::array<std::atomic<float>, kMaxVoices> guiDet_ {}, guiTgt_ {};
+    std::array<std::atomic<float>, kMaxVoices> guiDet_ {}, guiTgt_ {}, guiConf_ {};
+    std::atomic<int> noiseAtomic_ { 0 };
+    int noiseKind_ = 0;
+    float noiseCentroid_ = 0.0f;
 };
 
 } // namespace polytune

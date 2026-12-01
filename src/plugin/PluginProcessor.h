@@ -8,10 +8,11 @@
 #include "notes/AudioStore.h"
 #include "notes/AudioSidecar.h"
 #include "notes/ImportJob.h"
+#include "live/KeyDetector.h"
 #include <mutex>
 #include <thread>
 
-namespace polytune { class MonoTuner; class PolyTuner; }
+namespace polytune { class MonoTuner; class PolyTuner; class HarmonyEngine; }
 
 class PolyTuneProcessor : public juce::AudioProcessor, private juce::Timer
 {
@@ -78,6 +79,32 @@ public:
     bool isPreviewLooping() const noexcept { return previewKind.load (std::memory_order_relaxed) == 1; }
     std::atomic<double> previewPos { -1.0 };
     std::atomic<bool> transportPlaying { false };
+
+    // ---- Live features: MIDI learn, scenes, key detection / pitch heatmap, harmony meter -------
+    // MIDI Learn (message thread): the next CC that arrives is mapped to the parameter (index into
+    // getParameters()). Mappings live in the APVTS state child "LIVE_MIDI" (saved with the project).
+    void startMidiLearn (int paramIndex);
+    void cancelMidiLearn();
+    void clearMidiLearn (int paramIndex);
+    int  midiLearnTarget() const noexcept { return learnParam.load (std::memory_order_relaxed); }
+    int  ccForParam (int paramIndex) const noexcept;          // -1 = not mapped
+    // Scenes: 8 snapshots of every parameter (APVTS state child "LIVE_SCENES"). MIDI program
+    // change N (0..7) recalls scene N + 1.
+    static constexpr int kNumScenes = 8;
+    void saveScene (int index);                               // 0..7
+    void recallScene (int index);
+    bool hasScene (int index) const;
+    // Applies queued MIDI CC values, scene recalls and learned mappings on the message thread.
+    // Called by the processor's timer (30 Hz); public so a host test can pump it.
+    void handleAsyncControl();
+    // Pitch heatmap / key detection: seconds the input spent on each pitch class since the last reset.
+    std::array<std::atomic<float>, 12> pitchHist;
+    void resetPitchHistogram() noexcept { pitchHistResetReq.store (true, std::memory_order_release); }
+    polytune::KeyResult detectKey() const;
+    void applyKey (const polytune::KeyResult&);               // message thread: sets Key and Scale
+    float harmonyVoicePitch (int voice) const;                // GUI meter, NaN = silent
+    int   inputNoiseClass() const noexcept { return noiseClassForGui.load (std::memory_order_relaxed); }
+    static juce::StringArray harmonyIntervalNames();
 
     // ==== Note editor backend: AUTO CAPTURE, saved audio, IMPORT AUDIO, offline render / export ====
     // (implemented in the "Note editor backend" block of PluginProcessor.cpp)
@@ -176,6 +203,29 @@ private:
     void renderPreview (int mode, const polytune::TunerParams& params, int numSamples);
     juce::AudioBuffer<float> previewBuf;
     bool previewActiveThisBlock = false;
+
+    // ---- Live features (audio thread state) ----
+    std::array<std::unique_ptr<polytune::MonoTuner>, 2> monoLive;     // ultra-low-latency mono engines
+    std::unique_ptr<polytune::HarmonyEngine> harmony;
+    juce::AudioBuffer<float> harmonyBus;                               // L, R
+    std::vector<float> harmonyIn;
+    bool harmonyRunning = false;
+    std::array<std::atomic<int>, 128> ccMap;                           // CC -> parameter index, -1 = none
+    std::atomic<int> learnParam { -1 };
+    std::atomic<bool> ccMapDirty { false };
+    struct CCEvent { int param; float value; };
+    std::array<CCEvent, 512> ccFifo {};
+    std::atomic<uint32_t> ccFifoWrite { 0 }, ccFifoRead { 0 };
+    std::atomic<int> pendingScene { -1 };
+    std::atomic<bool> pitchHistResetReq { false };
+    std::atomic<int> noiseClassForGui { 0 };
+    juce::ValueTree midiMapTreeSeen;
+    void handleLiveMidi (const juce::MidiMessage&);                     // audio thread
+    void loadMidiMapFromState();
+    void storeMidiMapToState();
+    void processHarmony (const juce::AudioBuffer<float>& input, int numSamples, int mode);
+    int  activeLive = -1;
+    juce::SmoothedValue<float> leadGainSm, harmMixSm;
 
     juce::AudioBuffer<float> dryBuffer;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> dryDelay { 1 << 16 };

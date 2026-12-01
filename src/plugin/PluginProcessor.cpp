@@ -3,6 +3,7 @@
 #include "MonoTuner.h"
 #include "PolyTuner.h"
 #include "notes/NoteTools.h"
+#include "live/HarmonyEngine.h"
 
 namespace
 {
@@ -163,6 +164,48 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
                     AudioParameterFloatAttributes().withLabel ("dB")));
     p.push_back (std::make_unique<AudioParameterBool> (pid ("clipGuard"), "Clip Guard", true));
 
+    // ---- Live features ----------------------------------------------------------------------
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("breathProtect"), "Breath Protect", true));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("breathLevel"), "Breath Level",
+                    NormalisableRange<float> (-24.0f, 6.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("dB")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("deEss"), "De-ess",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("octaveGuard"), "Octave Guard", true));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("stabilizer"), "Stabilizer",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f,
+                    AudioParameterFloatAttributes().withLabel ("ms")));
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("liveMode"), "Ultra-Low Latency", false));
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("harmSource"), "Harmony Source",
+                    StringArray { "Scale Intervals", "MIDI Notes" }, 0));
+    {
+        static const float defPan[4] { -50.0f, 50.0f, -25.0f, 25.0f };
+        for (int v = 1; v <= 4; ++v)
+        {
+            const String n (v);
+            p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { "h" + n + "Interval", 1 }, "Harmony " + n + " Interval",
+                                                                  harmonyIntervalNames(), 0));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "h" + n + "Level", 1 }, "Harmony " + n + " Level",
+                            NormalisableRange<float> (-30.0f, 6.0f, 0.1f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "h" + n + "Pan", 1 }, "Harmony " + n + " Pan",
+                            NormalisableRange<float> (-100.0f, 100.0f, 1.0f), defPan[v - 1]));
+        }
+    }
+    p.push_back (std::make_unique<AudioParameterInt> (pid ("dblCount"), "Doubles", 0, 8, 0));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("dblSpread"), "Double Spread",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 70.0f, AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("dblTight"), "Double Tightness",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 70.0f, AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("dblLevel"), "Double Level",
+                    NormalisableRange<float> (-30.0f, 6.0f, 0.1f), -6.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("stackHumanize"), "Stack Humanize",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("harmMix"), "Harmony Mix",
+                    NormalisableRange<float> (0.0f, 100.0f, 0.1f), 100.0f, AudioParameterFloatAttributes().withLabel ("%")));
+    p.push_back (std::make_unique<AudioParameterFloat> (pid ("leadLevel"), "Lead Level",
+                    NormalisableRange<float> (-60.0f, 6.0f, 0.1f, 2.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+
     return { p.begin(), p.end() };
 }
 
@@ -185,6 +228,16 @@ PolyTuneProcessor::PolyTuneProcessor()
             poly[(size_t) q][(size_t) ch]->setQuality (q);
         }
     }
+    // live features
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        monoLive[(size_t) ch] = std::make_unique<polytune::MonoTuner>();
+        monoLive[(size_t) ch]->setLatencyMs (polytune::MonoTuner::kLiveLatencyMs);
+    }
+    harmony = std::make_unique<polytune::HarmonyEngine>();
+    for (auto& c : ccMap) c.store (-1);
+    for (auto& h : pitchHist) h.store (0.0f);
+
     previewMono = std::make_unique<polytune::MonoTuner>();
     for (int q = 0; q < 2; ++q)
     {
@@ -201,6 +254,7 @@ PolyTuneProcessor::PolyTuneProcessor()
 void PolyTuneProcessor::timerCallback()
 {
     pollNoteEditorJobs();   // note editor backend: imports, saved-audio loading, auto-align
+    handleAsyncControl();   // live features: MIDI learn / CC values / scene recalls
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
     noteHooks.pump();
@@ -253,13 +307,13 @@ bool PolyTuneProcessor::isBusesLayoutSupported (const BusesLayout& layouts) cons
 
 polytune::TunerEngine* PolyTuneProcessor::engineFor (int mode, int quality, int ch)
 {
-    if (mode == 0) return mono[(size_t) ch].get();
+    if (mode == 0) return activeLive == 1 ? monoLive[(size_t) ch].get() : mono[(size_t) ch].get();
     return poly[(size_t) juce::jlimit (0, 1, quality)][(size_t) ch].get();
 }
 
 int PolyTuneProcessor::latencyFor (int mode, int quality) const
 {
-    if (mode == 0) return mono[0]->latencySamples();
+    if (mode == 0) return activeLive == 1 ? monoLive[0]->latencySamples() : mono[0]->latencySamples();
     return poly[(size_t) juce::jlimit (0, 1, quality)][0]->latencySamples();
 }
 
@@ -274,6 +328,18 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         for (int q = 0; q < 2; ++q)
             poly[(size_t) q][(size_t) ch]->prepare (sampleRate, currentBlock);
     }
+
+    // live features
+    for (auto& m : monoLive) m->prepare (sampleRate, currentBlock);
+    harmony->prepare (sampleRate, currentBlock, juce::jmax (poly[1][0]->latencySamples(), poly[0][0]->latencySamples(), mono[0]->latencySamples()));
+    harmonyBus.setSize (2, currentBlock);
+    harmonyIn.assign ((size_t) currentBlock, 0.0f);
+    harmonyRunning = false;
+    activeLive = -1;
+    leadGainSm.reset (sampleRate, 0.05);
+    harmMixSm.reset (sampleRate, 0.05);
+    leadGainSm.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (getF (apvts, "leadLevel"), -60.0f));
+    harmMixSm.setCurrentAndTargetValue (getF (apvts, "harmMix") * 0.01f);
 
     previewMono->prepare (sampleRate, currentBlock);
     for (auto& e : previewPoly) e->prepare (sampleRate, currentBlock);
@@ -316,13 +382,16 @@ void PolyTuneProcessor::releaseResources() {}
 void PolyTuneProcessor::updateLatency (int mode)
 {
     const int quality = (int) getF (apvts, "quality");
-    if (mode == activeMode && (mode == 0 || quality == activeQuality)) return;
+    const int live = mode == 0 && getF (apvts, "liveMode") > 0.5f ? 1 : 0;
+    if (mode == activeMode && live == activeLive && (mode == 0 || quality == activeQuality)) return;
 
     activeMode = mode;
     activeQuality = quality;
+    activeLive = live;
     for (int ch = 0; ch < 2; ++ch) engineFor (mode, quality, ch)->reset();
 
     const int lat = latencyFor (mode, quality);
+    harmony->setLeadLatency (lat);   // harmony bus lines up with the lead
     dryDelay.reset();
     dryDelay.setDelay ((float) lat);
     setLatencySamples (lat);
@@ -400,6 +469,13 @@ void PolyTuneProcessor::buildParams (polytune::TunerParams& p)
     p.manualRetuneMs = getF (apvts, "noteRetune");
     p.sensitivity = getF (apvts, "sensitivity") * 0.01f;
     p.maxVoices = (int) getF (apvts, "voices");
+
+    // live features
+    p.breathProtect = getF (apvts, "breathProtect") > 0.5f;
+    p.breathGainDb = getF (apvts, "breathLevel");
+    p.deEss = getF (apvts, "deEss") * 0.01f;
+    p.octaveGuard = getF (apvts, "octaveGuard") > 0.5f;
+    p.stabilizerMs = getF (apvts, "stabilizer");
 }
 
 void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -414,6 +490,7 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         if (m.isNoteOn()) midiHeld[(size_t) m.getNoteNumber()] = true;
         else if (m.isNoteOff()) midiHeld[(size_t) m.getNoteNumber()] = false;
         else if (m.isAllNotesOff() || m.isAllSoundOff()) midiHeld.fill (false);
+        handleLiveMidi (m);   // MIDI learn / mapped CCs / program change -> scene
     }
     for (int i = 0; i < 128; ++i) midiHeldForGui[(size_t) i].store (midiHeld[(size_t) i], std::memory_order_relaxed);
 
@@ -468,6 +545,8 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         }
     }
 
+    processHarmony (buffer, numSamples, mode);   // harmonies / doubles from the dry input
+
     for (int ch = 0; ch < numCh; ++ch)
     {
         // Only channel 0 captures; other channels just read the overrides.
@@ -484,15 +563,21 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     const float* prev = previewActiveThisBlock ? previewBuf.getReadPointer (0) : nullptr;
 
     const bool guard = getF (apvts, "clipGuard") > 0.5f;
+    leadGainSm.setTargetValue (juce::Decibels::decibelsToGain (getF (apvts, "leadLevel"), -60.0f));
+    harmMixSm.setTargetValue (getF (apvts, "harmMix") * 0.01f);
+    const float* hb[2] { harmonyBus.getReadPointer (0), harmonyBus.getReadPointer (1) };
     for (int i = 0; i < numSamples; ++i)
     {
         const float w = wetGain.getNextValue();
         const float g = outGain.getNextValue();
+        const float lead = leadGainSm.getNextValue();
+        const float hm = harmonyRunning ? harmMixSm.getNextValue() : (harmMixSm.skip (1), 0.0f);
         float peak = 0.0f;
         for (int ch = 0; ch < numCh; ++ch)
         {
             auto* d = buffer.getWritePointer (ch);
-            d[i] = (w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i] + (prev != nullptr ? prev[i] : 0.0f)) * g;
+            const float h = hm == 0.0f ? 0.0f : hm * (numCh == 1 ? 0.5f * (hb[0][i] + hb[1][i]) : hb[ch][i]);
+            d[i] = ((w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i]) * lead + h + (prev != nullptr ? prev[i] : 0.0f)) * g;
             const float a = std::abs (d[i]);
             if (a > peak) peak = a;
         }
@@ -517,6 +602,256 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         meterTarget[(size_t) i].store (tgt[i], std::memory_order_relaxed);
     }
     meterCount.store (n, std::memory_order_release);
+
+    // live features: pitch heatmap / key detection histogram, breath classification for the GUI
+    if (pitchHistResetReq.exchange (false, std::memory_order_acq_rel))
+        for (auto& h : pitchHist) h.store (0.0f, std::memory_order_relaxed);
+    {
+        const float sec = (float) (numSamples / currentRate);
+        for (int i = 0; i < n; ++i)
+        {
+            const int pc = polytune::KeyDetector::pitchClass (det[i]);
+            if (pc >= 0) pitchHist[(size_t) pc].store (pitchHist[(size_t) pc].load (std::memory_order_relaxed) + sec, std::memory_order_relaxed);
+        }
+    }
+    noiseClassForGui.store (engineFor (mode, activeQuality, 0)->noiseClass(), std::memory_order_relaxed);
+}
+
+//==============================================================================
+// Live features: harmonies, MIDI learn, scenes, key detection
+//==============================================================================
+juce::StringArray PolyTuneProcessor::harmonyIntervalNames()
+{
+    juce::StringArray n;
+    for (const auto& iv : polytune::HarmonyEngine::intervals()) n.add (iv.name);
+    return n;
+}
+
+void PolyTuneProcessor::processHarmony (const juce::AudioBuffer<float>& input, int numSamples, int mode)
+{
+    (void) mode;
+    polytune::HarmonyParams hp;
+    hp.source = (int) getF (apvts, "harmSource");
+    static const char* const ivId[4] { "h1Interval", "h2Interval", "h3Interval", "h4Interval" };
+    static const char* const lvId[4] { "h1Level", "h2Level", "h3Level", "h4Level" };
+    static const char* const pnId[4] { "h1Pan", "h2Pan", "h3Pan", "h4Pan" };
+    for (int v = 0; v < 4; ++v)   // (no string building on the audio thread)
+    {
+        hp.interval[(size_t) v] = (int) getF (apvts, ivId[v]);
+        hp.levelDb[(size_t) v] = getF (apvts, lvId[v]);
+        hp.pan[(size_t) v] = getF (apvts, pnId[v]) * 0.01f;
+    }
+    hp.doubles = (int) getF (apvts, "dblCount");
+    hp.doubleSpread = getF (apvts, "dblSpread") * 0.01f;
+    hp.doubleTightness = getF (apvts, "dblTight") * 0.01f;
+    hp.doubleLevelDb = getF (apvts, "dblLevel");
+    hp.humanize = getF (apvts, "stackHumanize") * 0.01f;
+    hp.scaleMask = currentMask();
+    hp.midiHeld = midiHeld;
+    hp.referenceA4 = getF (apvts, "a4");
+    hp.sensitivity = getF (apvts, "sensitivity") * 0.01f;
+
+    const bool want = hp.anyVoice() && getF (apvts, "harmMix") > 0.0f;
+    if (! want || harmonyBus.getNumSamples() < numSamples || (int) harmonyIn.size() < numSamples)
+    {
+        harmonyRunning = false;
+        harmonyBus.clear();
+        return;
+    }
+    if (! harmonyRunning) { harmony->reset(); harmonyRunning = true; }
+    const int numCh = juce::jmin (2, input.getNumChannels());
+    for (int i = 0; i < numSamples; ++i)
+    {
+        float x = 0.0f;
+        for (int ch = 0; ch < numCh; ++ch) x += input.getReadPointer (ch)[i];
+        harmonyIn[(size_t) i] = numCh > 0 ? x / (float) numCh : 0.0f;
+    }
+    harmony->process (harmonyIn.data(), harmonyBus.getWritePointer (0), harmonyBus.getWritePointer (1), numSamples, hp);
+}
+
+float PolyTuneProcessor::harmonyVoicePitch (int voice) const { return harmony->voicePitch (voice); }
+
+void PolyTuneProcessor::handleLiveMidi (const juce::MidiMessage& m)
+{
+    if (m.isController())
+    {
+        const int cc = m.getControllerNumber();
+        if (cc < 0 || cc >= 120) return;   // 120..127 are channel mode messages
+        const int learn = learnParam.load (std::memory_order_acquire);
+        if (learn >= 0)
+        {
+            for (auto& c : ccMap) if (c.load (std::memory_order_relaxed) == learn) c.store (-1, std::memory_order_relaxed);
+            ccMap[(size_t) cc].store (learn, std::memory_order_release);
+            learnParam.store (-1, std::memory_order_release);
+            ccMapDirty.store (true, std::memory_order_release);
+        }
+        const int prm = ccMap[(size_t) cc].load (std::memory_order_acquire);
+        if (prm < 0) return;
+        const uint32_t w = ccFifoWrite.load (std::memory_order_relaxed), r = ccFifoRead.load (std::memory_order_acquire);
+        if (w - r >= (uint32_t) ccFifo.size()) return;   // full: drop (the next CC value will follow)
+        ccFifo[(size_t) (w % (uint32_t) ccFifo.size())] = { prm, (float) m.getControllerValue() / 127.0f };
+        ccFifoWrite.store (w + 1, std::memory_order_release);
+    }
+    else if (m.isProgramChange())
+    {
+        const int pn = m.getProgramChangeNumber();
+        if (pn >= 0 && pn < kNumScenes) pendingScene.store (pn, std::memory_order_release);
+    }
+}
+
+void PolyTuneProcessor::handleAsyncControl()
+{
+    // a new state (project load) brings its own MIDI map
+    if (apvts.state.getChildWithName ("LIVE_MIDI") != midiMapTreeSeen) loadMidiMapFromState();
+    if (ccMapDirty.exchange (false, std::memory_order_acq_rel)) storeMidiMapToState();
+
+    const auto& params = getParameters();
+    uint32_t r = ccFifoRead.load (std::memory_order_relaxed);
+    const uint32_t w = ccFifoWrite.load (std::memory_order_acquire);
+    while (r != w)
+    {
+        const CCEvent e = ccFifo[(size_t) (r % (uint32_t) ccFifo.size())];
+        ++r;
+        if (e.param >= 0 && e.param < params.size())
+            if (auto* prm = params[e.param])
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost (e.value);
+                prm->endChangeGesture();
+            }
+    }
+    ccFifoRead.store (r, std::memory_order_release);
+
+    const int sc = pendingScene.exchange (-1, std::memory_order_acq_rel);
+    if (sc >= 0) recallScene (sc);
+}
+
+static juce::String paramIdOf (juce::AudioProcessorParameter* p)
+{
+    if (auto* wp = dynamic_cast<juce::AudioProcessorParameterWithID*> (p)) return wp->paramID;
+    return {};
+}
+
+void PolyTuneProcessor::loadMidiMapFromState()
+{
+    for (auto& c : ccMap) c.store (-1, std::memory_order_relaxed);
+    auto t = apvts.state.getChildWithName ("LIVE_MIDI");
+    midiMapTreeSeen = t;
+    if (! t.isValid()) return;
+    const auto& params = getParameters();
+    for (const auto& m : t)
+    {
+        const int cc = m.getProperty ("cc", -1);
+        const juce::String id = m.getProperty ("param").toString();
+        if (cc < 0 || cc >= 128) continue;
+        for (int i = 0; i < params.size(); ++i)
+            if (paramIdOf (params[i]) == id) { ccMap[(size_t) cc].store (i, std::memory_order_release); break; }
+    }
+}
+
+void PolyTuneProcessor::storeMidiMapToState()
+{
+    auto t = apvts.state.getChildWithName ("LIVE_MIDI");
+    if (! t.isValid()) { t = juce::ValueTree ("LIVE_MIDI"); apvts.state.appendChild (t, nullptr); }
+    t.removeAllChildren (nullptr);
+    const auto& params = getParameters();
+    for (int cc = 0; cc < 128; ++cc)
+    {
+        const int i = ccMap[(size_t) cc].load (std::memory_order_acquire);
+        if (i < 0 || i >= params.size()) continue;
+        juce::ValueTree m ("MAP");
+        m.setProperty ("cc", cc, nullptr);
+        m.setProperty ("param", paramIdOf (params[i]), nullptr);
+        t.appendChild (m, nullptr);
+    }
+    midiMapTreeSeen = t;
+}
+
+void PolyTuneProcessor::startMidiLearn (int paramIndex)
+{
+    learnParam.store (paramIndex >= 0 && paramIndex < getParameters().size() ? paramIndex : -1, std::memory_order_release);
+}
+
+void PolyTuneProcessor::cancelMidiLearn() { learnParam.store (-1, std::memory_order_release); }
+
+void PolyTuneProcessor::clearMidiLearn (int paramIndex)
+{
+    for (auto& c : ccMap) if (c.load (std::memory_order_relaxed) == paramIndex) c.store (-1, std::memory_order_release);
+    if (learnParam.load() == paramIndex) learnParam.store (-1);
+    storeMidiMapToState();
+}
+
+int PolyTuneProcessor::ccForParam (int paramIndex) const noexcept
+{
+    for (int cc = 0; cc < 128; ++cc) if (ccMap[(size_t) cc].load (std::memory_order_relaxed) == paramIndex) return cc;
+    return -1;
+}
+
+void PolyTuneProcessor::saveScene (int index)
+{
+    if (index < 0 || index >= kNumScenes) return;
+    auto scenes = apvts.state.getChildWithName ("LIVE_SCENES");
+    if (! scenes.isValid()) { scenes = juce::ValueTree ("LIVE_SCENES"); apvts.state.appendChild (scenes, nullptr); }
+    for (int i = scenes.getNumChildren(); --i >= 0;)
+        if ((int) scenes.getChild (i).getProperty ("index", -1) == index) scenes.removeChild (i, nullptr);
+    juce::ValueTree sc ("SCENE");
+    sc.setProperty ("index", index, nullptr);
+    for (auto* prm : getParameters())
+    {
+        const auto id = paramIdOf (prm);
+        if (id.isNotEmpty()) sc.setProperty (id, prm->getValue(), nullptr);
+    }
+    scenes.appendChild (sc, nullptr);
+}
+
+bool PolyTuneProcessor::hasScene (int index) const
+{
+    const auto scenes = apvts.state.getChildWithName ("LIVE_SCENES");
+    for (const auto& sc : scenes) if ((int) sc.getProperty ("index", -1) == index) return true;
+    return false;
+}
+
+void PolyTuneProcessor::recallScene (int index)
+{
+    const auto scenes = apvts.state.getChildWithName ("LIVE_SCENES");
+    for (const auto& sc : scenes)
+    {
+        if ((int) sc.getProperty ("index", -1) != index) continue;
+        for (auto* prm : getParameters())
+        {
+            const auto id = paramIdOf (prm);
+            if (id.isEmpty() || ! sc.hasProperty (id)) continue;
+            const float v = (float) sc.getProperty (id);
+            if (std::abs (prm->getValue() - v) < 1.0e-7f) continue;
+            prm->beginChangeGesture();
+            prm->setValueNotifyingHost (v);
+            prm->endChangeGesture();
+        }
+        return;
+    }
+}
+
+polytune::KeyResult PolyTuneProcessor::detectKey() const
+{
+    std::array<double, 12> h {};
+    for (int i = 0; i < 12; ++i) h[(size_t) i] = pitchHist[(size_t) i].load (std::memory_order_relaxed);
+    return polytune::KeyDetector::detect (h);
+}
+
+void PolyTuneProcessor::applyKey (const polytune::KeyResult& r)
+{
+    if (! r.valid) return;
+    auto set = [this] (const char* id, float plain)
+    {
+        if (auto* prm = apvts.getParameter (id))
+        {
+            prm->beginChangeGesture();
+            prm->setValueNotifyingHost (prm->convertTo0to1 (plain));
+            prm->endChangeGesture();
+        }
+    };
+    set ("key", (float) r.key);
+    set ("scale", r.minor ? 2.0f : 1.0f);   // scales(): 1 = Major, 2 = Minor
 }
 
 polytune::TunerEngine* PolyTuneProcessor::previewEngineFor (int mode, int quality)

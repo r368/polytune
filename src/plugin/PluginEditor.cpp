@@ -190,6 +190,28 @@ void NoteStrip::paint (juce::Graphics& g)
         g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
         g.drawText (kNoteNames[i] + (bypass ? juce::String (" (BYP)") : juce::String()), r, juce::Justification::centred);
     }
+
+    // Pitch heatmap (live features): time sung on each pitch class, relative to the most sung one.
+    float hist[12], top = 0.0f, total = 0.0f;
+    for (int i = 0; i < 12; ++i)
+    {
+        hist[i] = proc.pitchHist[(size_t) i].load (std::memory_order_relaxed);
+        top = juce::jmax (top, hist[i]);
+        total += hist[i];
+    }
+    if (top > 0.0f)
+        for (int i = 0; i < 12; ++i)
+        {
+            if (hist[i] <= 0.0f || 100.0f * hist[i] < 0.5f * total) continue;   // (< 0.5 %: not shown)
+            auto r = juce::Rectangle<float> (w * (float) i, 0.0f, w, (float) getHeight()).reduced (6.0f, 3.0f);
+            const float share = hist[i] / top;
+            g.setColour (colours::accent2.withAlpha (0.35f + 0.6f * share));
+            g.fillRoundedRectangle (r.getX(), r.getBottom() - 4.0f, r.getWidth() * share, 4.0f, 2.0f);
+            g.setColour (colours::text.withAlpha (0.8f));
+            g.setFont (juce::FontOptions (9.0f));
+            g.drawText (juce::String (juce::roundToInt (100.0f * hist[i] / total)) + "%",
+                        r.withTrimmedBottom (5.0f), juce::Justification::bottomRight);
+        }
 }
 
 void NoteStrip::mouseDown (const juce::MouseEvent& e)
@@ -223,7 +245,7 @@ void NoteStrip::mouseDown (const juce::MouseEvent& e)
 
 //==============================================================================
 PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), display (p), noteStrip (p), notesPanel (p)
+    : AudioProcessorEditor (&p), proc (p), display (p), noteStrip (p), notesPanel (p), harmonyPanel (p)
 {
     setLookAndFeel (&lnf);
 
@@ -269,7 +291,56 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     addToggle (anyOctaveBtn, anyOctaveAtt, "midiAnyOctave", "ANY OCTAVE");
     addToggle (clipGuardBtn, clipGuardAtt, "clipGuard", "CLIP GUARD");
     addToggle (learnBtn, learnAtt, "learnMidi", "LEARN MIDI");
-    noteStrip.setTooltip ("Click: note On / Remove.  Right-click or Alt-click: Bypass (left as sung).");
+    noteStrip.setTooltip ("Click: note On / Remove.  Right-click or Alt-click: Bypass (left as sung).  "
+                          "Pink bars: pitch heatmap (time sung per note since RESET).");
+
+    // ---- Live features ----
+    addKnob (stabilizer, "stabilizer", "STABILIZER");
+    addKnob (breathLevel, "breathLevel", "BREATH LEVEL");
+    addKnob (deEss, "deEss", "DE-ESS");
+    addToggle (breathBtn, breathAtt, "breathProtect", "BREATH PROTECT");
+    addToggle (octaveBtn, octaveAtt, "octaveGuard", "OCTAVE GUARD");
+    addToggle (liveBtn, liveAtt, "liveMode", "LOW LATENCY");
+    liveBtn.setTooltip ("Ultra-low latency (Mono mode): 6 ms instead of 22 ms  (right-click: MIDI Learn)");
+    for (auto* b : { &vibPageBtn, &advPageBtn })
+    {
+        b->setRadioGroupId (2);
+        b->setClickingTogglesState (true);
+        b->setColour (juce::TextButton::buttonColourId, colours::panelHi);
+        b->setColour (juce::TextButton::buttonOnColourId, colours::accent.withAlpha (0.3f));
+        b->setColour (juce::TextButton::textColourOnId, colours::accent);
+        b->setColour (juce::TextButton::textColourOffId, colours::dim);
+        addAndMakeVisible (*b);
+    }
+    vibPageBtn.setToggleState (true, juce::dontSendNotification);
+    vibPageBtn.onClick = [this] { showAdvanced (false); };
+    advPageBtn.onClick = [this] { showAdvanced (true); };
+    for (auto* b : { &scenesBtn, &detectKeyBtn, &heatResetBtn })
+    {
+        b->setColour (juce::TextButton::buttonColourId, colours::panelHi);
+        b->setColour (juce::TextButton::textColourOffId, colours::text);
+        addAndMakeVisible (*b);
+    }
+    scenesBtn.setTooltip ("Save / recall scenes 1-8 (MIDI program change 1-8 recalls them)");
+    scenesBtn.onClick = [this]
+    {
+        juce::Component::SafePointer<PolyTuneEditor> safe (this);
+        scenesMenu().showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&scenesBtn),
+                                    [safe] (int r) { if (safe != nullptr) safe->applyScenesMenu (r); });
+    };
+    detectKeyBtn.setTooltip ("Set Key and Scale from what has been sung since RESET");
+    detectKeyBtn.onClick = [this] { detectKeyClicked(); };
+    heatResetBtn.setTooltip ("Clear the pitch heatmap");
+    heatResetBtn.onClick = [this] { proc.resetPitchHistogram(); keyResult.setText ({}, juce::dontSendNotification); };
+    for (auto* l : { &keyResult, &noiseLabel })
+    {
+        l->setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        l->setColour (juce::Label::textColourId, colours::accent);
+        l->setJustificationType (juce::Justification::centredLeft);
+        addAndMakeVisible (*l);
+    }
+    noiseLabel.setJustificationType (juce::Justification::centred);
+    addChildComponent (harmonyPanel);
 
     static const SpeedPreset presets[kNumSpeedPresets] {
         { "ROBOT 0", 0.0f }, { "FAST 10", 10.0f }, { "MEDIUM 40", 40.0f }, { "NATURAL 100", 100.0f }, { "SLOW 250", 250.0f } };
@@ -295,7 +366,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
         };
         addAndMakeVisible (b);
     }
-    speedTimer.fn = [this] { refreshSpeedButtons(); };
+    speedTimer.fn = [this] { refreshSpeedButtons(); refreshLiveUi(); };
     refreshSpeedButtons();
     speedTimer.startTimerHz (10);
 
@@ -303,7 +374,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     addAndMakeVisible (noteStrip);
     addChildComponent (notesPanel);
 
-    for (auto* b : { &autoTab, &notesTab })
+    for (auto* b : { &autoTab, &notesTab, &harmonyTab })
     {
         b->setRadioGroupId (1);
         b->setClickingTogglesState (true);
@@ -316,6 +387,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     autoTab.setToggleState (true, juce::dontSendNotification);
     autoTab.onClick = [this] { showNotes (false); };
     notesTab.onClick = [this] { showNotes (true); };
+    harmonyTab.onClick = [this] { showPage (2); };
 
     setResizable (true, true);
     setResizeLimits (1080, 680, 2400, 1600);
@@ -339,15 +411,18 @@ std::vector<PolyTuneEditor::Knob*> PolyTuneEditor::allKnobs()
 {
     return { &retune, &humanize, &flexTune, &naturalVibrato, &amount, &tolerance, &scaleDetune, &transpose,
              &formantShift, &throat, &sensitivity, &lowHz, &highHz, &voices, &a4, &mix, &output,
-             &vibRate, &vibDepth, &vibDelay, &vibOnset, &vibVariation, &vibAmp };
+             &vibRate, &vibDepth, &vibDelay, &vibOnset, &vibVariation, &vibAmp,
+             &stabilizer, &breathLevel, &deEss };
 }
 
 void PolyTuneEditor::addKnob (Knob& k, const juce::String& paramId, const juce::String& name)
 {
     k.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     k.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 74, 15);
-    if (auto* prm = proc.apvts.getParameter (paramId)) k.slider.setTooltip (prm->getName (64));
+    if (auto* prm = proc.apvts.getParameter (paramId)) k.slider.setTooltip (prm->getName (64) + "  (right-click: MIDI Learn)");
     k.slider.setPopupDisplayEnabled (false, false, nullptr);
+    k.slider.setLearnTarget (proc, paramId);
+    k.caption = name;
     addAndMakeVisible (k.slider);
     k.label.setText (name, juce::dontSendNotification);
     k.label.setJustificationType (juce::Justification::centred);
@@ -356,18 +431,21 @@ void PolyTuneEditor::addKnob (Knob& k, const juce::String& paramId, const juce::
     k.attachment = std::make_unique<SliderAttachment> (proc.apvts, paramId, k.slider);
 }
 
-void PolyTuneEditor::addCombo (juce::ComboBox& c, std::unique_ptr<ComboAttachment>& a, const juce::String& paramId)
+void PolyTuneEditor::addCombo (LearnCombo& c, std::unique_ptr<ComboAttachment>& a, const juce::String& paramId)
 {
+    c.setLearnTarget (proc, paramId);
     if (auto* param = dynamic_cast<juce::AudioParameterChoice*> (proc.apvts.getParameter (paramId)))
         c.addItemList (param->choices, 1);
     addAndMakeVisible (c);
     a = std::make_unique<ComboAttachment> (proc.apvts, paramId, c);
 }
 
-void PolyTuneEditor::addToggle (juce::ToggleButton& b, std::unique_ptr<ButtonAttachment>& a,
+void PolyTuneEditor::addToggle (LearnToggle& b, std::unique_ptr<ButtonAttachment>& a,
                                 const juce::String& paramId, const juce::String& text)
 {
     b.setButtonText (text);
+    b.getProperties().set ("caption", text);
+    b.setLearnTarget (proc, paramId);
     addAndMakeVisible (b);
     a = std::make_unique<ButtonAttachment> (proc.apvts, paramId, b);
 }
@@ -381,9 +459,10 @@ void PolyTuneEditor::paint (juce::Graphics& g)
                                              colours::accent2, (float) header.getX() + 150.0f, 0.0f, false));
     g.drawText ("POLYTUNE", header.removeFromLeft (160), juce::Justification::centredLeft);
 
-    if (! notesVisible)
+    if (! notesVisible && ! harmonyVisible)
     {
-        static const char* titles[3] { "CORRECTION", "TONE  /  TRACKING  /  OUTPUT", "CREATE VIBRATO" };
+        const char* titles[3] { "CORRECTION", "TONE  /  TRACKING  /  OUTPUT",
+                                advancedVisible ? "ADVANCED  /  LIVE" : "CREATE VIBRATO" };
         for (int i = 0; i < 3; ++i)
         {
             auto r = rowArea[i].toFloat();
@@ -399,15 +478,82 @@ void PolyTuneEditor::paint (juce::Graphics& g)
     g.setColour (colours::dim);
     g.setFont (juce::FontOptions (11.0f));
     const int lat = proc.getLatencySamples();
-    g.drawText ("latency " + juce::String (lat) + " smp", getLocalBounds().removeFromBottom (18).reduced (16, 0),
-                juce::Justification::centredRight);
+    const double sr = proc.getSampleRate() > 0.0 ? proc.getSampleRate() : 48000.0;
+    g.drawText ("latency " + juce::String (1000.0 * lat / sr, 1) + " ms (" + juce::String (lat) + " smp)",
+                getLocalBounds().removeFromBottom (18).reduced (16, 0), juce::Justification::centredRight);
 }
 
-void PolyTuneEditor::showNotes (bool show)
+void PolyTuneEditor::showPage (int page)
 {
-    notesVisible = show;
+    notesVisible = page == 1;
+    harmonyVisible = page == 2;
+    autoTab.setToggleState (page == 0, juce::dontSendNotification);
+    notesTab.setToggleState (page == 1, juce::dontSendNotification);
+    harmonyTab.setToggleState (page == 2, juce::dontSendNotification);
     resized();
     repaint();
+}
+
+void PolyTuneEditor::showAdvanced (bool adv)
+{
+    advancedVisible = adv;
+    vibPageBtn.setToggleState (! adv, juce::dontSendNotification);
+    advPageBtn.setToggleState (adv, juce::dontSendNotification);
+    resized();
+    repaint();
+}
+
+juce::PopupMenu PolyTuneEditor::scenesMenu()
+{
+    juce::PopupMenu m;
+    m.addSectionHeader ("Recall  (or MIDI program change 1-8)");
+    for (int i = 0; i < PolyTuneProcessor::kNumScenes; ++i)
+        m.addItem (1 + i, "Recall scene " + juce::String (i + 1), proc.hasScene (i));
+    m.addSectionHeader ("Save current settings");
+    for (int i = 0; i < PolyTuneProcessor::kNumScenes; ++i)
+        m.addItem (101 + i, "Save scene " + juce::String (i + 1) + (proc.hasScene (i) ? "  (replace)" : ""));
+    return m;
+}
+
+void PolyTuneEditor::applyScenesMenu (int r)
+{
+    if (r >= 1 && r <= PolyTuneProcessor::kNumScenes) proc.recallScene (r - 1);
+    else if (r >= 101 && r < 101 + PolyTuneProcessor::kNumScenes) proc.saveScene (r - 101);
+}
+
+void PolyTuneEditor::detectKeyClicked()
+{
+    const auto r = proc.detectKey();
+    if (! r.valid)
+    {
+        keyResult.setText ("sing a few seconds...", juce::dontSendNotification);
+        return;
+    }
+    proc.applyKey (r);
+    keyResult.setText (kNoteNames[r.key] + (r.minor ? " minor" : " major") + "  "
+                       + juce::String (juce::roundToInt (100.0f * r.confidence)) + "%", juce::dontSendNotification);
+}
+
+void PolyTuneEditor::refreshLiveUi()
+{
+    for (auto* k : allKnobs())
+    {
+        bool learning = false;
+        k->label.setText (polytune::live::learnCaption (proc, k->slider.learnParamId(), k->caption, learning), juce::dontSendNotification);
+        k->label.setColour (juce::Label::textColourId, learning ? colours::accent2 : colours::dim);
+    }
+    for (auto* b : { &formantBtn, &midiBtn, &anyOctaveBtn, &clipGuardBtn, &learnBtn, &breathBtn, &octaveBtn, &liveBtn })
+    {
+        bool learning = false;
+        b->setButtonText (polytune::live::learnCaption (proc, b->learnParamId(), b->getProperties()["caption"].toString(), learning));
+    }
+    const bool monoMode = proc.apvts.getRawParameterValue ("mode")->load() < 0.5f;
+    liveBtn.setAlpha (monoMode ? 1.0f : 0.4f);
+    static const char* kinds[3] { "INPUT: VOICED", "INPUT: BREATH", "INPUT: SIBILANT" };
+    const int nc = juce::jlimit (0, 2, proc.inputNoiseClass());
+    noiseLabel.setText (kinds[nc], juce::dontSendNotification);
+    noiseLabel.setColour (juce::Label::textColourId, nc == 0 ? colours::dim : colours::accent2);
+    repaint (getLocalBounds().removeFromBottom (18));
 }
 
 void PolyTuneEditor::resized()
@@ -417,9 +563,10 @@ void PolyTuneEditor::resized()
     header.removeFromLeft (160);
     auto place = [&header] (juce::Component& c, int w) { c.setBounds (header.removeFromLeft (w).reduced (3, 12)); };
     {
-        auto tabs = header.removeFromRight (240);
+        auto tabs = header.removeFromRight (336);
+        harmonyTab.setBounds (tabs.removeFromRight (100).reduced (3, 11));
         notesTab.setBounds (tabs.removeFromRight (120).reduced (3, 11));
-        autoTab.setBounds (tabs.removeFromRight (120).reduced (3, 11));
+        autoTab.setBounds (tabs.removeFromRight (116).reduced (3, 11));
     }
     const float hw = (float) header.getWidth() / 640.0f; // share what's left between the boxes
     place (modeBox, (int) (140 * hw));
@@ -428,7 +575,7 @@ void PolyTuneEditor::resized()
     place (qualityBox, (int) (130 * hw));
     place (inputTypeBox, (int) (150 * hw));
 
-    const bool a = ! notesVisible;
+    const bool a = ! notesVisible && ! harmonyVisible;
     for (juce::Component* c : { (juce::Component*) &display, (juce::Component*) &noteStrip, (juce::Component*) &formantBtn,
                                 (juce::Component*) &midiBtn, (juce::Component*) &anyOctaveBtn, (juce::Component*) &clipGuardBtn, (juce::Component*) &learnBtn,
                                 (juce::Component*) &vibShapeBox, (juce::Component*) &vibShapeLabel })
@@ -439,13 +586,27 @@ void PolyTuneEditor::resized()
         k->slider.setVisible (a);
         k->label.setVisible (a);
     }
+    // Third row: CREATE VIBRATO or ADVANCED
+    for (juce::Component* c : { (juce::Component*) &vibShapeBox, (juce::Component*) &vibShapeLabel,
+                                (juce::Component*) &vibRate.slider, (juce::Component*) &vibRate.label, (juce::Component*) &vibDepth.slider, (juce::Component*) &vibDepth.label,
+                                (juce::Component*) &vibDelay.slider, (juce::Component*) &vibDelay.label, (juce::Component*) &vibOnset.slider, (juce::Component*) &vibOnset.label,
+                                (juce::Component*) &vibVariation.slider, (juce::Component*) &vibVariation.label, (juce::Component*) &vibAmp.slider, (juce::Component*) &vibAmp.label })
+        c->setVisible (a && ! advancedVisible);
+    for (juce::Component* c : { (juce::Component*) &breathBtn, (juce::Component*) &octaveBtn, (juce::Component*) &liveBtn, (juce::Component*) &scenesBtn,
+                                (juce::Component*) &noiseLabel, (juce::Component*) &breathLevel.slider, (juce::Component*) &breathLevel.label,
+                                (juce::Component*) &deEss.slider, (juce::Component*) &deEss.label })
+        c->setVisible (a && advancedVisible);
+    for (juce::Component* c : { (juce::Component*) &vibPageBtn, (juce::Component*) &advPageBtn, (juce::Component*) &detectKeyBtn,
+                                (juce::Component*) &heatResetBtn, (juce::Component*) &keyResult })
+        c->setVisible (a);
     notesPanel.setVisible (notesVisible);
-    if (notesVisible)
+    harmonyPanel.setVisible (harmonyVisible);
+    if (! a)
     {
         for (auto& r : rowArea) r = {};
         auto rest = area;
         rest.removeFromBottom (18);
-        notesPanel.setBounds (rest);
+        (notesVisible ? (juce::Component&) notesPanel : (juce::Component&) harmonyPanel).setBounds (rest);
         return;
     }
 
@@ -456,6 +617,13 @@ void PolyTuneEditor::resized()
     auto toggles = area.removeFromBottom (38).reduced (0, 5);
     auto strip = area.removeFromBottom (38).reduced (0, 4);
     display.setBounds (area.reduced (0, 6));
+    {
+        // heatmap tools at the right of the note strip
+        auto tools = strip.removeFromRight (330);
+        detectKeyBtn.setBounds (tools.removeFromLeft (100).reduced (4, 2));
+        heatResetBtn.setBounds (tools.removeFromRight (66).reduced (4, 2));
+        keyResult.setBounds (tools.reduced (4, 0));
+    }
     noteStrip.setBounds (strip);
 
     // Toggles on the left, retune speed presets on the right.
@@ -484,13 +652,33 @@ void PolyTuneEditor::resized()
             k->slider.setBounds (cell);
         }
     };
-    layoutRow (rowArea[0], {}, { &retune, &humanize, &flexTune, &naturalVibrato, &amount, &tolerance, &scaleDetune, &transpose });
+    layoutRow (rowArea[0], {}, { &retune, &humanize, &flexTune, &naturalVibrato, &amount, &tolerance, &scaleDetune, &transpose, &stabilizer });
     layoutRow (rowArea[1], {}, { &formantShift, &throat, &sensitivity, &lowHz, &highHz, &voices, &a4, &mix, &output });
     {
         // Vibrato row: shape selector first, then the knobs.
         auto row = rowArea[2].reduced (8, 0);
-        row.removeFromTop (15);
+        {
+            auto pages = row.removeFromTop (20).withTrimmedTop (3).removeFromRight (176);
+            advPageBtn.setBounds (pages.removeFromRight (88).reduced (2, 0));
+            vibPageBtn.setBounds (pages.reduced (2, 0));
+        }
         const int w = row.getWidth() / 7;
+        {
+            // ADVANCED page (same row)
+            auto adv = row;
+            auto toggleCell = [&adv, w] { auto c = adv.removeFromLeft (w).reduced (6, 0); return c.withSizeKeepingCentre (c.getWidth(), 30); };
+            breathBtn.setBounds (toggleCell());
+            for (auto* k : { &breathLevel, &deEss })
+            {
+                auto c = adv.removeFromLeft (w).reduced (3, 0);
+                k->label.setBounds (c.removeFromTop (14));
+                k->slider.setBounds (c);
+            }
+            octaveBtn.setBounds (toggleCell());
+            liveBtn.setBounds (toggleCell());
+            scenesBtn.setBounds (toggleCell());
+            noiseLabel.setBounds (adv.reduced (4, 0));
+        }
         auto cell = row.removeFromLeft (w).reduced (6, 0);
         vibShapeLabel.setBounds (cell.removeFromTop (14));
         vibShapeBox.setBounds (cell.withSizeKeepingCentre (cell.getWidth(), 28));

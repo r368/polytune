@@ -79,8 +79,37 @@ Zoom and scroll: use the mouse wheel to scroll pitch, Shift+wheel to scroll time
 | A4 Ref | Tuning reference from 415 to 466 Hz. |
 | Mix / Output | Dry/wet blend and output level. |
 | Clip Guard | A peak limiter at −0.3 dBFS on the output, so nothing leaves the plugin clipped. It does nothing below that level. |
+| Stabilizer | 0 to 100 ms. A new target note must be held this long before the correction moves to it, so a wobbly voice sitting between two notes doesn't flip back and forth. 0 = off. |
+| Detect Key / heatmap | The pink bars under the note strip show how long you've sung each note since **RESET**. **DETECT KEY** sets Key and Scale (major or minor) from that. |
+
+The third row of the AUTO-TUNE tab switches between **VIBRATO** (Create Vibrato) and **ADVANCED**:
+
+| Control | What it does |
+|---|---|
+| Breath Protect | On by default. Breaths and "s"/"sh" sounds are passed through untouched (no pitch or formant shift), so they never sound robotic or warbly. The ADVANCED row shows what the input is right now (voiced / breath / sibilant). |
+| Breath Level | −24 to +6 dB. Turns breaths down (or up). Needs Breath Protect. |
+| De-ess | 0 to 100%. Turns sibilants down by up to 12 dB. Needs Breath Protect. |
+| Octave Guard | On by default. Stops the pitch detection from jumping an octave on a weak fundamental or vocal fry. Real octave leaps are still followed. |
+| Low Latency | Mono mode only: 6 ms latency instead of 22 ms, for singing live through the plugin. Very low voices shifted down by several semitones sound slightly rougher than in the normal mode. The latency is shown at the bottom right, in ms. |
+| Scenes | Save the current settings as scene 1 to 8 and recall them from the menu, or with MIDI program change 1 to 8. Scenes are saved with the project. |
 
 Every control is a normal plugin parameter, so it can be automated in your DAW.
+
+**MIDI Learn:** right-click any knob, switch or menu on the AUTO-TUNE or HARMONY tab and choose **MIDI Learn**, then move a knob or fader on your MIDI controller. The control's name shows the CC number it's mapped to. **Clear MIDI** removes the mapping. Mappings are saved with the project.
+
+## Harmony
+
+The **HARMONY** tab adds up to 4 harmony voices and up to 8 doubles, all made from your lead vocal in real time, in stereo, lined up with the lead (no extra latency).
+
+| Control | What it does |
+|---|---|
+| Source | **Scale Intervals:** each voice follows you at an interval (−2 octaves to +2 octaves) in the Key / Scale set on the AUTO-TUNE tab, counted in scale steps, so a "+3rd" is a major or minor third as the key needs. Hold a chord on MIDI and the voices snap to its chord tones. **MIDI Notes:** hold up to 4 notes; each voice sings one held note (lowest first). |
+| Voice 1–4: Interval / Level / Pan | The interval of each voice (Scale Intervals source), its level (−30 to +6 dB) and its place in the stereo field. Each voice shows the note it's singing. Harmony voices keep your vibrato and only sing while you sing a note. |
+| Doubles | 0 to 8 double-tracked copies of the lead, each slightly detuned and delayed. |
+| Spread / Tightness / Level | How wide the doubles are spread in stereo, how tight they are (100% = closely matched, 0% = loose), and their level (−30 to +6 dB). |
+| Stack Humanize | 0 to 100%. Gives every harmony voice and double its own slight pitch drift, timing and tone, so the stack sounds like several singers. |
+| Lead Level | −60 to +6 dB. Level of the lead (the auto-tuned vocal), so you can turn it down to hear the stack alone. |
+| Harmony Mix | 0 to 100%. Level of the whole harmony and doubles stack. |
 
 The plugin reports its latency to your DAW, so your tracks stay in time.
 
