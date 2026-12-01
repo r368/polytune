@@ -117,6 +117,38 @@ These are in the Note Editor too: the **TIME** tool in the tool box, the **TAKES
 
 **RENDER HQ.** Exports, RENDER, the EXPORT tiles and BATCH FILES use the high-quality engine: a phase vocoder with an 8192-sample window. It is too slow to run live, and it is cleaner on held, shifted notes. In tests a mono vowel shifted up 3 semitones goes from -64.9 dB to -82.0 dB of distortion and noise; a pure sine from -30.5 dB to -82.5 dB. In Poly mode the larger window helps sustained vowels (-75.9 to -82.0 dB) but not pure sines or low notes (about the same, within 4 dB). Playback in the DAW is not changed.
 
+## ARA 2: editing clips in the DAW (Live 13, Studio One, Logic, Cubase, Reaper ...)
+
+PolyTune is also an **ARA 2** plug-in (VST3 and AU), like Melodyne. In a host with ARA, PolyTune gets each clip's audio straight from the DAW. You don't record it in by playing the song.
+
+- **Analysis:** each clip is analysed in the background the first time you open it. The Note Editor's status line shows `ARA - <clip> - analysing 40%`, then `ARA - <clip> - N notes`.
+- **Editing:** the Note Editor shows the notes of the clip **selected in the DAW**. With nothing selected, it shows the clip under the playhead and switches as the song plays. Edits belong to the clip, not to a time in the song:
+  - move the clip and its edits move with it;
+  - trim the clip and the edits stay on the same sung notes;
+  - copy the clip: when the DAW makes the copy its own ARA modification (most do), the copy starts with the same edits and is then edited on its own. Otherwise the copies share their edits.
+- **Saving:** the notes and edits are saved in the DAW project, in the ARA part of the project file. A reopened project is not analysed again.
+- **Playback:** each clip plays its own audio, corrected with its edits, with **no latency**. The Mode, Retune, key/scale and other settings still apply. After an edit, the corrected clip is rendered again in the background. While that runs, the status line shows `rendering`, and the clip plays its previous version (or, the very first time, the uncorrected audio) until the new one is ready. An export or bounce waits for it.
+- **Without ARA** (Live 12 and every non-ARA host): nothing changes. PolyTune is the normal real-time plug-in described above. Load it as an audio effect, and the Note Editor records what plays through it.
+
+### Ableton Live 13 (Arrangement View)
+
+Ableton added ARA 2 in **Live 13**, announced on 10 Nov 2026 and in public beta now, with release planned for early 2027. Ableton's announcement says ARA processors open **inside Arrangement View audio clips**, on single clips and take lanes. Session View clips are not supported. Only **one ARA plug-in** can be used in a Set at a time, and you can render the edits to audio or remove the ARA processor afterwards.
+
+To use PolyTune there:
+
+1. Use the **VST3** on Windows, or the VST3 or AU on macOS. In *Settings → Plug-Ins*, turn on VST3 (and AU) plug-ins and rescan.
+2. In **Arrangement View**, select the audio clip (or take lane), open its Clip View, and choose **PolyTune** as the clip's ARA plug-in.
+3. The PolyTune window opens on the **NOTE EDITOR** tab with that clip's notes. Edit as usual. Select another clip in the Arrangement to edit that one.
+4. To commit, use Live's render/consolidate option for the ARA clip, or keep PolyTune live on the clip.
+
+**Not confirmed:** I wrote this from Ableton's announcement and press coverage, before testing in Live 13 itself. The exact name and place of the control that adds an ARA plug-in to a clip may differ in the beta (in Studio One and Cubase it is called an *ARA extension*). If PolyTune is missing from Live 13's ARA list, check that the VST3 version is installed, not an older copy. PolyTune is an ARA 2 *effect*, so it should appear anywhere Melodyne does.
+
+Other ARA hosts:
+- **Studio One:** drag PolyTune onto the audio event, or use the event's context menu, where ARA plug-ins such as Melodyne are listed.
+- **Cubase / Nuendo:** *Audio → Extensions → PolyTune*.
+- **Logic Pro:** pick it in the track's ARA plug-in slot (AU).
+- **Reaper:** load it as the item's FX. Reaper hands ARA plug-ins the item's audio.
+
 ## Controls
 
 | Control | What it does |
@@ -200,7 +232,11 @@ cmake --build build --config Release
 
 The plugins end up in `build/PolyTune_artefacts/Release/`. To install them, copy `PolyTune.vst3` to `C:\Program Files\Common Files\VST3` on Windows or to `~/Library/Audio/Plug-Ins/VST3` on macOS, and copy `PolyTune.component` to `~/Library/Audio/Plug-Ins/Components`.
 
-The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process, and `PolyTuneTimelineHostTest` for timing edits, RENDER HQ, tracking, clip follow, lock to beats, takes and their UI).
+**ARA 2** is on by default (`-DPOLYTUNE_ARA=OFF` builds the plain plug-in). JUCE needs Celemony's ARA SDK 2.2.0. CMake fetches it from GitHub (`Celemony/ARA_SDK`, tag `releases/2.2.0`, only its `ARA_API` and `ARA_Library` parts), so CI builds ARA on Windows and macOS with no extra steps. To use a local copy, pass `-DJUCE_GLOBAL_ARA_SDK_PATH=/path/to/ARA_SDK`.
+
+The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process, and `PolyTuneTimelineHostTest` for timing edits, RENDER HQ, tracking, clip follow, lock to beats, takes and their UI). With ARA there are also two ARA tests:
+- `PolyTuneARAHostTest` is an ARA host built on JUCE's ARA hosting. It loads the built VST3 as an ARA plug-in and checks four things: the analysis of a sung test clip, the rendered clip output, an edit after moving or trimming the clip, and the archive round-trip.
+- `PolyTuneARAEditorTest` runs the processor and Note Editor in process. It checks the clip under the playhead, the host's selection, the `ARA` status line, and that editor edits reach the clip's audio.
 
 GitHub Actions (`.github/workflows/build.yml`) builds Windows and macOS on every push. You can download the results from the run's Artifacts.
 
