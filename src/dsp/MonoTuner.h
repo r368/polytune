@@ -68,7 +68,26 @@
 //  Hann-weighted mean square over a whole number of detected periods (as many as fit in the
 //  refinement span Wr + P), so a steady tone reads a ripple-free level (full-scale sine ~0.707).
 //
-//  Latency: constant 22 ms (latencySamples() = round(0.022 * fs)).
+//  Breath / sibilant protection (TunerParams::breathProtect): every hop the newest 8 ms of raw
+//  input are classified (polytune::classifyNoise: YIN voicing + aperiodicity, zero-crossing rate,
+//  spectral centroid from the first-difference energy). Frames classified as breath / sibilant are
+//  synthesised with formant factor 1 (no formant shift), so with gain 0 dB they are the input
+//  delayed by latencySamples() bit for bit; breathGainDb / deEss set a gain (one-pole, 5 ms) applied
+//  to those grains. The voiced shift still fades out with the 15 ms voicing release, and grain
+//  overlap-add crossfades the boundaries.
+//
+//  Octave guard (TunerParams::octaveGuard): a YIN candidate an octave (or two) away from the period
+//  of the previous voiced frame (within 120 ms) is only taken when the old period has become
+//  implausible: an octave DOWN needs CMND(old lag) >= 0.6 (the old period is gone, not just a
+//  subharmonic / alternating-period fry), an octave UP needs CMND(new) <= CMND(old) + 0.02 (as
+//  periodic as the old period, not a weak fundamental). Either must hold for 2 consecutive hops
+//  (hysteresis); otherwise the dip at the old lag is used. getConfidence() = 1 - CMND at the
+//  chosen lag (0 when unvoiced).
+//
+//  Latency: constant, 22 ms by default (latencySamples() = round(0.022 * fs)); setLatencyMs() before
+//  prepare() selects a lower value for live tracking (see kLiveLatencyMs): grains are then capped to
+//  fit (sub-period PSOLA for low notes) and the unvoiced pass-through spacing shrinks so the dry path
+//  stays exactly latencySamples() late.
 //  Real-time safety: all memory is allocated in prepare(); process() does no allocation, no
 //  locks, no system calls. getDetected() reads two std::atomic<float> and is GUI-thread safe.
 // =====================================================================================
@@ -94,8 +113,18 @@ public:
     static constexpr double kHopMs        = 4.0;    // analysis hop
     static constexpr double kPassPeriodMs = 5.0;    // grain spacing for unvoiced pass-through
     static constexpr float  kNoteHyst     = 0.10f;  // semitones of note-choice hysteresis
+    static constexpr double kLiveLatencyMs = 6.0;   // ultra-low latency live mode (see README / tests/mono/test_live_latency.cpp)
+    static constexpr double kMinLatencyMs  = 3.0;
+    static constexpr double kLiveGrainFloor = 0.15;  // smallest grain budget (fraction) when reserving half a period
 
     MonoTuner() = default;
+
+    // Engine latency in ms (takes effect at the next prepare()). 22 ms = studio default.
+    void setLatencyMs (double ms) noexcept
+    {
+        latencyMs = std::isfinite (ms) ? (ms < kMinLatencyMs ? kMinLatencyMs : (ms > kLatencyMs ? kLatencyMs : ms)) : kLatencyMs;
+    }
+    double getLatencyMs() const noexcept { return latencyMs; }
 
     // ---------------------------------------------------------------------------------
     void prepare (double sampleRate, int maxBlockSize) override
@@ -108,8 +137,11 @@ public:
         hopDec   = std::max (1, (int) std::lround (kHopMs * 0.001 * fsd));
         hop      = hopDec * D;
         hopsPerSec = (float) (fs / (double) hop);
-        latency  = (int) std::lround (kLatencyMs * 0.001 * fs);
+        latency  = (int) std::lround (latencyMs * 0.001 * fs);
+        // Unvoiced pass-through grains must fit the latency exactly: s - n <= passPeriod and the grain
+        // reads up to hR = passPeriod past its centre, so latency >= 2 passPeriod + 3.
         passPeriod = std::max (8.0, std::round (kPassPeriodMs * 0.001 * fs));
+        { const double cap = std::floor (((double) latency - 6.0) * 0.5); if (passPeriod > cap) passPeriod = cap > 8.0 ? cap : 8.0; }
         maxPeriod  = fs / (double) kMinFreqLimit;
 
         tauMaxAlloc = (int) std::ceil (fsd / (double) kMinFreqLimit) + 2;
@@ -156,6 +188,9 @@ public:
         frameCount = 0; lastTc = -1.0e18;
 
         voiced = false; unvoicedRun = 0; period = 0.0; detMidi = 0.0f;
+        lastGoodPeriod = 0.0; hopsSinceGood = 1000; octRun = 0; noiseGain = 1.0f; noiseKind = 0;
+        confAtomic.store (0.0f, std::memory_order_relaxed);
+        noiseAtomic.store (0, std::memory_order_relaxed);
         corr = 0.0f; vGain = 0.0f; ampGain = 1.0f; hopsSinceRaw = 1;
         corrector.reset();
 
@@ -239,6 +274,14 @@ public:
         return 1;
     }
 
+    int getConfidence (float* conf, int maxCount) const override
+    {
+        if (conf == nullptr || maxCount < 1) return 0;
+        conf[0] = confAtomic.load (std::memory_order_relaxed);
+        return 1;
+    }
+    int noiseClass() const override { return noiseAtomic.load (std::memory_order_relaxed); }
+
     // ---- diagnostics (not part of TunerEngine) ----
     float currentShiftSemis() const { return shiftAtomic.load (std::memory_order_relaxed); }
     int   hopSize() const { return hop; }
@@ -264,7 +307,9 @@ private:
         float  period = 0.0f; // full-rate period in samples
         float  shift = 0.0f;  // total pitch shift in semitones
         float  gain = 1.0f;   // created-vibrato tremolo gain (<= 1)
+        float  ngain = 1.0f;  // breath / de-ess gain
         bool   active = false;
+        bool   noise = false; // breath / sibilant frame under protection: no formant processing
     };
 
     static constexpr int kFrameRing = 256;
@@ -296,6 +341,32 @@ private:
         const float fmt = std::isfinite (p.formantShiftSemis) ? std::clamp (p.formantShiftSemis, -24.0f, 24.0f) : 0.0f;
         formantFactor = std::exp2 ((double) fmt / 12.0);
         preserveFormants = p.preserveFormants;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Octave guard: returns the YIN lag to use (maybe the dip at the previous period), updating tf.
+    template <class Interp>
+    int octaveGuard (int best, double& tf, int tauMin, int tauMax, Interp&& interp)
+    {
+        const int guardHops = (int) std::lround (0.120 * (double) hopsPerSec);
+        if (! (lastGoodPeriod > 0.0) || hopsSinceGood > guardHops) { octRun = 0; return best; }
+        const double q = std::log2 (tf * (double) D / lastGoodPeriod);
+        const double k = std::round (q);
+        if (k == 0.0 || std::fabs (q - k) > 0.15) { octRun = 0; return best; }
+        // the candidate's own lag moved back to the previous octave (does not drift with jitter)
+        const double tPrev = tf / std::exp2 (k);
+        const int lo = std::max (tauMin > 1 ? tauMin : 2, (int) std::floor (tPrev * 0.94));
+        const int hi = std::min (tauMax - 1, (int) std::ceil (tPrev * 1.06));
+        if (lo >= hi) { octRun = 0; return best; }
+        int bm = lo;
+        for (int t = lo + 1; t <= hi; ++t) if (yinC[(size_t) t] < yinC[(size_t) bm]) bm = t;
+        const float cPrev = yinC[(size_t) bm], cNew = yinC[(size_t) best];
+        bool accept = k > 0.0 ? cPrev >= 0.6f : cNew <= cPrev + 0.02f;
+        if (accept) { if (++octRun < 2) accept = false; }
+        else octRun = 0;
+        if (accept) { octRun = 0; return best; }
+        tf = interp (bm);
+        return bm;
     }
 
     // ---------------------------------------------------------------------------------
@@ -355,6 +426,7 @@ private:
 
         bool raw = false;
         double newPeriod = 0.0;
+        float aper = -1.0f, cmndChosen = 1.0f;
 
         if (decCount >= (int64_t) N)
         {
@@ -387,6 +459,11 @@ private:
                     yinC[(size_t) tau] = run > 0.0 ? (float) (yinD[(size_t) tau] * (double) tau / run) : 1.0f;
                 }
                 int best = -1;
+                {
+                    float mn = 1.0e9f;
+                    for (int tau = tauMin; tau <= tauMax; ++tau) if (yinC[(size_t) tau] < mn) mn = yinC[(size_t) tau];
+                    aper = mn;
+                }
                 for (int tau = tauMin; tau <= tauMax; ++tau)
                 {
                     if (yinC[(size_t) tau] < thr)
@@ -398,13 +475,21 @@ private:
                 }
                 if (best > 0 && best < tauMax)
                 {
-                    double tf = best;
-                    if (best > 1)
+                    auto interp = [this] (int b0) -> double
                     {
-                        const double a = yinC[(size_t) (best - 1)], b = yinC[(size_t) best], c = yinC[(size_t) (best + 1)];
-                        const double den = a - 2.0 * b + c;
-                        if (den > 0.0) tf += std::clamp (0.5 * (a - c) / den, -1.0, 1.0);
-                    }
+                        double t = b0;
+                        if (b0 > 1)
+                        {
+                            const double a = yinC[(size_t) (b0 - 1)], b = yinC[(size_t) b0], c = yinC[(size_t) (b0 + 1)];
+                            const double den = a - 2.0 * b + c;
+                            if (den > 0.0) t += std::clamp (0.5 * (a - c) / den, -1.0, 1.0);
+                        }
+                        return t;
+                    };
+                    double tf = interp (best);
+                    if (p.octaveGuard)
+                        best = octaveGuard (best, tf, tauMin, tauMax, interp);
+                    cmndChosen = yinC[(size_t) best];
                     newPeriod = refinePeriod (tf * (double) D);
                     const double pMin = fs / (double) maxF * 0.85;
                     raw = std::isfinite (newPeriod) && newPeriod >= std::max (2.0, pMin) && newPeriod <= maxPeriod;
@@ -412,8 +497,46 @@ private:
             }
         }
 
-        if (raw) { voiced = true; unvoicedRun = 0; period = newPeriod; }
-        else if (voiced && ++unvoicedRun >= 2) voiced = false;
+        if (raw) { voiced = true; unvoicedRun = 0; period = newPeriod; lastGoodPeriod = newPeriod; hopsSinceGood = 0; }
+        else
+        {
+            if (voiced && ++unvoicedRun >= 2) voiced = false;
+            if (hopsSinceGood < 100000) ++hopsSinceGood;
+            octRun = 0;
+        }
+        {
+            float cf = 1.0f - cmndChosen;
+            cf = cf < 0.0f ? 0.0f : (cf > 1.0f ? 1.0f : cf);
+            if (raw) confAtomic.store (cf, std::memory_order_relaxed);
+            else if (! voiced) confAtomic.store (0.0f, std::memory_order_relaxed);
+        }
+
+        // breath / sibilant classification of the newest 8 ms of raw input
+        {
+            const int L8 = std::max (16, (int) std::lround (0.008 * fs));
+            const int64_t inMask = inSize - 1;
+            double e = 0.0, ed = 0.0;
+            int zc = 0;
+            float prev = inBuf[(size_t) ((n - L8) & inMask)];
+            for (int j = 0; j < L8; ++j)
+            {
+                const float x = inBuf[(size_t) ((n - L8 + 1 + j) & inMask)];
+                e += (double) x * x;
+                const double d = (double) x - (double) prev;
+                ed += d * d;
+                if ((x >= 0.0f) != (prev >= 0.0f)) ++zc;
+                prev = x;
+            }
+            const float rmsDb = (float) (10.0 * std::log10 (e / (double) L8 + 1.0e-20));
+            const float centroid = e > 1.0e-20 ? (float) (fs / (2.0 * 3.14159265358979323846) * std::sqrt (ed / e)) : 0.0f;
+            const int kind = classifyNoise (voiced, rmsDb, centroid, -1.0f, (float) zc / (float) L8, aper);
+            noiseKind = p.breathProtect ? kind : 0;
+            noiseAtomic.store (kind, std::memory_order_relaxed);
+            const float want = noiseGainFor (noiseKind, centroid, p);
+            const float ga = std::exp (-1.0f / (hopsPerSec * 0.005f));
+            noiseGain = ga * noiseGain + (1.0f - ga) * want;
+            if (std::fabs (noiseGain - 1.0f) < 1.0e-6f && want == 1.0f) noiseGain = 1.0f;
+        }
 
         // Centre of the analysis (refinement) window, in input samples, and as host time.
         const double delay = voiced ? 0.5 * ((double) lastWr + period) : 0.5 * ((double) wRefMin + passPeriod);
@@ -474,6 +597,8 @@ private:
         f.shift = shift;
         f.gain = active ? 1.0f + vGain * (ampGain - 1.0f) : 1.0f;
         f.active = active && period > 1.0;
+        f.noise = noiseKind != 0;
+        f.ngain = noiseGain;
         ++frameCount;
 
         if (voiced)
@@ -552,15 +677,26 @@ private:
         const double t0 = s - (double) latency; // nominal input position for this output time
         const Frame f = lookupFrame (t0);
         const bool active = f.active;
-        const float grainGain = f.gain;
+        const float grainGain = f.gain * f.ngain;
 
         const double P = active ? std::clamp ((double) f.period, 2.0, maxPeriod) : passPeriod;
         const double r = active ? std::clamp (std::exp2 ((double) f.shift / 12.0), 0.25, 4.0) : 1.0;
         double g = preserveFormants ? formantFactor : r * formantFactor;
+        if (f.noise) g = preserveFormants ? 1.0 : r;   // protected breath / sibilant: no formant processing
         g = std::clamp (g, 0.25, 4.0);
 
         const double Pout = P / r;
-        const double Hcap = std::max (2.0, ((double) latency - 6.0) / (1.0 + g));
+        // Grain size cap. In live mode (latency below the studio value) half a period is reserved so the
+        // analysis position can stay centred on the nominal one (c up to +P/2): the average delay of
+        // shifted voiced audio then equals latencySamples() (sub-period grains for low notes).
+        double budget = (double) latency - 6.0;
+        if (active && latencyMs < kLatencyMs - 1.0e-6)
+        {
+            const double b2 = budget - 0.5 * P;
+            const double floorB = kLiveGrainFloor * budget;
+            budget = b2 > floorB ? b2 : floorB;
+        }
+        const double Hcap = std::max (2.0, budget / (1.0 + g));
         const int M = std::max (1, (int) std::ceil (Pout / Hcap));
         const double ds = Pout / (double) M;   // synthesis spacing (output samples)
         const double da = P / (double) M;      // analysis step (input samples)
@@ -684,6 +820,11 @@ private:
     int unvoicedRun = 0;
     double period = 0.0;
     float detMidi = 0.0f, corr = 0.0f, vGain = 0.0f, lastShift = 0.0f, ampGain = 1.0f;
+    double lastGoodPeriod = 0.0, latencyMs = kLatencyMs;
+    int hopsSinceGood = 1000, octRun = 0, noiseKind = 0;
+    float noiseGain = 1.0f;
+    std::atomic<float> confAtomic { 0.0f };
+    std::atomic<int> noiseAtomic { 0 };
     int hopsSinceRaw = 1;
     VoiceCorrector corrector { kNoteHyst, 1u };
 

@@ -40,3 +40,11 @@ add_test(NAME level COMMAND test_level)
 add_executable(test_notes notes/test_notes.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/notes/NoteSession.cpp)
 target_link_libraries(test_notes PRIVATE Threads::Threads)
 add_test(NAME notes COMMAND test_notes)
+
+# Live features: breath / sibilant protection and octave guard (both engines)
+add_executable(test_protect correction/test_protect.cpp)
+add_test(NAME protect COMMAND test_protect)
+
+# Live features: ultra-low-latency mono mode (reported vs actual latency)
+add_executable(test_live_latency mono/test_live_latency.cpp)
+add_test(NAME live_latency COMMAND test_live_latency)

@@ -287,6 +287,53 @@ void testNoteTracking()
     check (la < 1e-4 && lb > 0.3, "a legato note change starts a new note");
 }
 
+// Number of target-note changes in a robot-mode run (output rounded to the nearest semitone).
+int noteChanges (const Run& r, double t0, double t1)
+{
+    int c = 0; long last = -1000;
+    for (size_t i = 0; i < r.t.size(); ++i)
+    {
+        if (r.t[i] < t0 || r.t[i] > t1 || ! std::isfinite (r.out[i])) continue;
+        const long n = std::lround (r.out[i]);
+        if (last != -1000 && n != last) ++c;
+        last = n;
+    }
+    return c;
+}
+
+void testStabilizer()
+{
+    std::printf ("\n[12] Note Stabilizer (stabilizerMs)\n");
+    TunerParams p = chromatic();
+    // a long note sung right between C and C# (60.48) with a 6 Hz +-25 c wobble
+    auto wob = [] (double t) { return 60.48 + 0.25 * std::sin (2 * kPi * 6.0 * t); };
+    auto r0 = run (p, wob, 3.0);
+    p.stabilizerMs = 20.0f;
+    auto r20 = run (p, wob, 3.0);
+    p.stabilizerMs = 100.0f;
+    auto r100 = run (p, wob, 3.0);
+    const int c0 = noteChanges (r0, 0.1, 3.0), c20 = noteChanges (r20, 0.1, 3.0), c100 = noteChanges (r100, 0.1, 3.0);
+    std::printf ("  wobbling note (83 ms half-period): target changes off %d, 20 ms %d, 100 ms %d\n", c0, c20, c100);
+    check (c0 >= 10, "without the stabilizer the target flips with the wobble");
+    check (c100 == 0, "Stabilizer 100 ms: wobbles shorter than the window never move the target (the note sits still)");
+    check (c20 > c0 / 2, "Stabilizer 20 ms (shorter than the wobble) still follows it: the window sets what is ignored");
+    // a real (legato, glided) note change is still taken, after the window
+    auto glide = [] (double t) { return t < 1.0 ? 60.2 : (t < 1.06 ? 60.2 + (t - 1.0) / 0.06 * 1.6 : 61.8); };
+    p.stabilizerMs = 100.0f;
+    auto g = run (p, glide, 2.0);
+    double when = -1;
+    for (size_t i = 0; i < g.t.size(); ++i) if (g.t[i] > 1.0 && std::fabs (g.out[i] - 62.0) < 1e-3) { when = g.t[i]; break; }
+    const double dev = maxAbsDev (g, 1.3, 2.0, 62.0);
+    std::printf ("  glide 60.2 -> 61.8 at 1.00-1.06 s: target reaches D at %.3f s, then max dev %.4f\n", when, dev);
+    check (when > 1.0 && when < 1.3 && dev < 1e-4, "a held new note is taken after the window (plus glide and averaging: < 240 ms)");
+    p.stabilizerMs = 0.0f;
+    auto g0 = run (p, glide, 2.0);
+    double when0 = -1;
+    for (size_t i = 0; i < g0.t.size(); ++i) if (g0.t[i] > 1.0 && std::fabs (g0.out[i] - 62.0) < 1e-3) { when0 = g0.t[i]; break; }
+    std::printf ("  same glide without the stabilizer: D at %.3f s\n", when0);
+    check (when0 > 1.0 && when0 < when, "the stabilizer delays a note change (it is what holds the target)");
+}
+
 } // namespace
 
 int main()
@@ -303,5 +350,6 @@ int main()
     testCreatedVibrato();
     testManualAndBypass();
     testNoteTracking();
+    testStabilizer();
     return finish ("test_corrector");
 }

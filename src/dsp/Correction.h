@@ -15,6 +15,10 @@
 //      with a small hysteresis toward the previous note. The decision pitch is the instantaneous
 //      pitch (robot mode) moved toward the centre by max(humanize, flexTune > 0 ? 1 : 0), so
 //      vibrato and bends do not flip the target.
+//      Note Stabilizer (stabilizerMs = S > 0): the decision pitch is further averaged by a one-pole
+//      with tau = S / 2 (restarted at onsets), and a change of the target note is only taken once the
+//      new note has been chosen continuously for S; until then the previous note stays the target.
+//      Wobbles shorter than S therefore never move the target and long notes sit still.
 //   4. Wanted correction (semitones) = amount * flexWeight * (target - followPitch), where
 //      followPitch = det + humanize * (centre - det): at humanize 1 the correction moves the
 //      CENTRE onto the target and the singer's vibrato / drift ride on top.
@@ -68,6 +72,7 @@ public:
         vibPhase = 0.0f; rng = seed0;
         nRate = nDepth = tRate = tDepth = 0.0f; varClock = 0.0f;
         lastGain = 1.0f;
+        stabDec = 0.0f; pendNote = 0; pendTime = 0.0f; havePend = false;
     }
 
     // Unvoiced frame (or the voice vanished): the next voiced frame starts a new note.
@@ -121,9 +126,16 @@ public:
         {
             // ---- 3. target note -----------------------------------------------------------
             const float decW = humanize > (flex > 0.0f ? 1.0f : 0.0f) ? humanize : (flex > 0.0f ? 1.0f : 0.0f);
-            const float dec = det + decW * (c2 - det);
+            float dec = det + decW * (c2 - det);
+            const float stabS = finiteOr (p.stabilizerMs, 0.0f) * 0.001f;
+            if (stabS > 0.0f)
+            {
+                const float sa = std::exp (-dt / (0.5f * stabS));
+                stabDec = onset ? dec : sa * stabDec + (1.0f - sa) * dec;
+                dec = stabDec;
+            }
             float tgt = 0.0f;
-            const bool found = chooseTarget (dec, p, tgt);
+            const bool found = chooseTarget (dec, p, tgt, stabS, dt);
 
             // a different note while far from the centre = new note (legato step)
             if (found && ! onset && noteChanged && std::fabs (det - c2) > 0.5f)
@@ -278,11 +290,12 @@ private:
         o1 = o2 = det;
         haveNote = false;
         vibPhase = 0.0f;
+        stabDec = det; havePend = false; pendTime = 0.0f;
     }
 
     // Scale target (with scale detune) for the decision pitch, with hysteresis toward the previous
     // note. Returns false when the nearest note is bypassed / nothing is allowed nearby.
-    bool chooseTarget (float dec, const TunerParams& p, float& tgt) noexcept
+    bool chooseTarget (float dec, const TunerParams& p, float& tgt, float stabS, float dt) noexcept
     {
         noteChanged = false;
         TunerParams q = p;   // POD copy, no allocation
@@ -311,7 +324,16 @@ private:
             // maybe the bias pushed onto a bypassed / empty candidate: decide without it
             if (! resolve (dec, t)) { haveNote = false; return false; }
         }
-        const int note = (int) std::lround (t - detuneSemis (p));
+        int note = (int) std::lround (t - detuneSemis (p));
+        if (stabS > 0.0f && haveNote && note != lastNote && noteAllowed (lastNote, p))
+        {
+            // stabilizer: a new note must be chosen continuously for stabS before it is taken
+            if (havePend && pendNote == note) pendTime += dt;
+            else { havePend = true; pendNote = note; pendTime = dt; }
+            if (pendTime < stabS) note = lastNote;
+            else havePend = false;
+        }
+        else havePend = false;
         noteChanged = haveNote && note != lastNote;
         haveNote = true;
         lastNote = note;
@@ -359,6 +381,9 @@ private:
     float c1 = 0.0f, c2 = 0.0f, o1 = 0.0f, o2 = 0.0f;
     float vibPhase = 0.0f, nRate = 0.0f, nDepth = 0.0f, tRate = 0.0f, tDepth = 0.0f, varClock = 0.0f;
     float lastGain = 1.0f;
+    float stabDec = 0.0f, pendTime = 0.0f;
+    int pendNote = 0;
+    bool havePend = false;
 };
 
 } // namespace polytune

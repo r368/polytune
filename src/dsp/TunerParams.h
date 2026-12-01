@@ -99,7 +99,61 @@ struct TunerParams
     float sensitivity = 0.5f;        // 0..1, higher = tracks quieter or noisier material
 
     int maxVoices = 6;               // poly mode: max simultaneous notes tracked
+
+    // ---- Live features (defaults = off, so the engines behave exactly as before) ----
+    // Breath & sibilant protection: unvoiced, noisy segments (breaths, s, sh, t) are passed through
+    // without pitch or formant processing, with a smooth crossfade at voiced / unvoiced boundaries.
+    bool  breathProtect = false;
+    float breathGainDb = 0.0f;       // -24..+6 dB, gain for segments classified as breaths (needs breathProtect)
+    float deEss = 0.0f;              // 0..1, dynamic reduction of segments classified as sibilants (up to -12 dB at 1)
+    // Octave-jump guard: detection rejects implausible octave jumps (subharmonics, weak fundamentals)
+    // with hysteresis; a new octave must be clearly better for a sustained time before it is accepted.
+    bool  octaveGuard = false;
+    // Note stabilizer (ms, 0..100): target-note changes must persist this long before they are taken,
+    // and the decision pitch is averaged over this window, so short wobbles do not move the target.
+    float stabilizerMs = 0.0f;
 };
+
+// Frame classification for breath / sibilant protection (shared by both engines).
+// Inputs are cheap per-frame features of the raw input:
+//   periodic  : the pitch detector found a voice in this frame
+//   rmsDb     : frame level (dBFS)
+//   centroidHz: spectral centroid estimate
+//   flatness  : spectral flatness 0..1 (1 = white noise), or < 0 if unknown
+//   zcr       : zero crossings per sample (0..1)
+//   aperiodicity: YIN aperiodicity (minimum CMND in the search range, 0..1+), or < 0 if unknown
+// Returns 0 = voiced / silence / unknown, 1 = breath (broadband noise), 2 = sibilant (bright noise).
+inline int classifyNoise (bool periodic, float rmsDb, float centroidHz, float flatness, float zcr, float aperiodicity = -1.0f) noexcept
+{
+    if (periodic) return 0;
+    if (! (rmsDb > -70.0f)) return 0;                  // silence (or NaN)
+    const bool noisy = zcr > 0.08f || centroidHz > 1500.0f || flatness > 0.15f || aperiodicity > 0.5f;
+    if (! noisy) return 0;                             // low, dull and unpitched: hum / rumble, leave it
+    return centroidHz > 3500.0f ? 2 : 1;
+}
+
+// Gain (linear) for a classified frame. kind: 0 none, 1 breath, 2 sibilant. The de-esser is dynamic:
+// it acts only on frames detected as sibilant, and brighter sibilants get more reduction
+// (depth = 12 dB * deEss * w, w = 0.5 at a 3.5 kHz centroid rising to 1 at >= 6 kHz).
+inline float noiseGainFor (int kind, float centroidHz, const TunerParams& p) noexcept
+{
+    if (! p.breathProtect) return 1.0f;
+    if (kind == 1)
+    {
+        float db = std::isfinite (p.breathGainDb) ? p.breathGainDb : 0.0f;
+        db = db < -24.0f ? -24.0f : (db > 6.0f ? 6.0f : db);
+        return std::pow (10.0f, db / 20.0f);
+    }
+    if (kind == 2)
+    {
+        float a = std::isfinite (p.deEss) ? p.deEss : 0.0f;
+        a = a < 0.0f ? 0.0f : (a > 1.0f ? 1.0f : a);
+        float w = std::isfinite (centroidHz) ? (centroidHz - 3500.0f) / 2500.0f : 0.0f;
+        w = w < 0.0f ? 0.0f : (w > 1.0f ? 1.0f : w);
+        return std::pow (10.0f, -12.0f * a * (0.5f + 0.5f * w) / 20.0f);
+    }
+    return 1.0f;
+}
 
 inline float hzToMidi (float hz, float a4 = 440.0f) { return 69.0f + 12.0f * std::log2 (hz / a4); }
 inline float midiToHz (float m, float a4 = 440.0f)  { return a4 * std::exp2 ((m - 69.0f) / 12.0f); }
@@ -177,6 +231,12 @@ public:
     // pitch shifting changes the crest factor (up to ~+2 dB on transients / formant-shifted material
     // at 0 dBFS input), so the host / plugin decides whether a clip guard is needed.
     virtual float takeOutputPeak() noexcept { return 0.0f; }
+    // Detection confidence (0..1) of each voice reported by getDetected(), same order, for the most
+    // recent analysis frame (0 for unvoiced). Lock-free, any thread.
+    virtual int getConfidence (float* conf, int maxCount) const { (void) conf; (void) maxCount; return 0; }
+    // Classification of the most recent analysis frame for breath / sibilant protection:
+    // 0 = voiced / silence, 1 = breath, 2 = sibilant. Lock-free, any thread.
+    virtual int noiseClass() const { return 0; }
 };
 
 } // namespace polytune
