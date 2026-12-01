@@ -291,6 +291,7 @@ PolyTuneProcessor::PolyTuneProcessor()
 
 void PolyTuneProcessor::timerCallback()
 {
+    pollARA();              // ARA 2: shown clip, edits <-> clip, renders (does nothing unless bound to ARA)
     pollNoteEditorJobs();   // note editor backend: imports, saved-audio loading, auto-align
     pollTimelineFeatures(); // ==== timeline features: takes, clip follow, beat lock, from-store playback ====
     pollMultiTrack();       // Phase 3 multi-track: chord recording, LINK sync, batch
@@ -332,6 +333,11 @@ void PolyTuneProcessor::timerCallback()
 PolyTuneProcessor::~PolyTuneProcessor()
 {
     stopTimer();
+   #if JucePlugin_Enable_ARA
+    if (araDC != nullptr) araDC->removeInstance (this);
+    if (auto* r = getPlaybackRenderer<polytune::ara::PlaybackRenderer>()) r->engine.store (nullptr);
+    araEngine.reset();
+   #endif
     multiShutdown();                                     // Phase 3 multi-track: leave the LINK registry, stop the batch
     importJob.reset();                                   // stops the import thread
     audioLoadCancel.store (true);
@@ -424,9 +430,21 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     activeQuality = -1;
     midiHeld.fill (false);
     updateLatency ((int) getF (apvts, "mode"));
+   #if JucePlugin_Enable_ARA
+    // ARA 2: the playback renderer (and editor renderer) of this instance; no latency when bound
+    prepareToPlayForARA (sampleRate, samplesPerBlock, getMainBusNumOutputChannels(), getProcessingPrecision());
+    araPrepared.store (true);
+    if (araEngine != nullptr) araEngine->setOutputRate (sampleRate);
+    if (isBoundToARA()) setLatencySamples (0);
+   #endif
 }
 
-void PolyTuneProcessor::releaseResources() {}
+void PolyTuneProcessor::releaseResources()
+{
+   #if JucePlugin_Enable_ARA
+    releaseResourcesForARA();
+   #endif
+}
 
 void PolyTuneProcessor::updateLatency (int mode)
 {
@@ -548,6 +566,7 @@ void PolyTuneProcessor::buildParams (polytune::TunerParams& p)
 void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
+    if (isARAActive()) { processBlockARA (buffer, midi); return; }   // ARA 2: the host's clips (ARAFeatures.cpp)
     const int numSamples = buffer.getNumSamples();
     const int numCh = juce::jmin (2, buffer.getNumChannels());
 
@@ -1163,6 +1182,13 @@ juce::AudioProcessorEditor* PolyTuneProcessor::createEditor()
 void PolyTuneProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    if (isARAActive())
+    {   // ARA 2: the notes, edits and audio of the clips are in the host's ARA archive, not here
+        multiSaveState (state);
+        if (auto xml = state.createXml())
+            copyXmlToBinary (*xml, destData);
+        return;
+    }
     std::string blob;
     {
         std::lock_guard<std::mutex> lock (sessionMutex);
@@ -1190,6 +1216,14 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
         if (xml->hasTagName (apvts.state.getType()))
         {
             auto state = juce::ValueTree::fromXml (*xml);
+            if (isARAActive())
+            {   // ARA 2: only the settings (the clips' notes and edits come from the ARA archive)
+                for (const char* id : { "noteSession", "autoCapture", "audioId" }) state.removeProperty (id, nullptr);
+                loadTimelineState (state);   // (removes its properties; takes are not used with ARA)
+                multiLoadState (state);
+                apvts.replaceState (state);
+                return;
+            }
             const auto encoded = state.getProperty ("noteSession").toString();
             state.removeProperty ("noteSession", nullptr);
             // note editor: AUTO CAPTURE and the saved audio (loaded in the background)
@@ -1334,6 +1368,7 @@ void PolyTuneProcessor::startAudioLoad (const juce::String& id)
 
 bool PolyTuneProcessor::startImport (const juce::File& file, double placeAt, bool autoAlign, juce::String& error)
 {
+    if (isARAActive()) { error = "With ARA the notes come from the clip itself (no import needed)"; return false; }
     if (importJob != nullptr) { error = "An import is already running"; return false; }
     if (! file.existsAsFile()) { error = "File not found"; return false; }
     if (! (placeAt >= 0.0)) placeAt = 0.0;

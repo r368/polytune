@@ -11,6 +11,27 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
 endif()
 
+# ARA 2 (Audio Random Access, e.g. Ableton Live 13, Studio One, Logic, Cubase, Reaper): JUCE needs
+# Celemony's ARA SDK. JUCE 8.0.4 expects ARA SDK 2.2.0 (JUCE docs/ARA.md). Pass
+# -DJUCE_GLOBAL_ARA_SDK_PATH=/path/to/ARA_SDK to use a local copy; otherwise it is fetched here
+# (Apache 2.0; only its ARA_API and ARA_Library submodules are needed). -DPOLYTUNE_ARA=OFF builds
+# the plain plug-in without ARA.
+option(POLYTUNE_ARA "Build PolyTune as an ARA 2 plug-in (VST3 / AU)" ON)
+if(POLYTUNE_ARA AND NOT JUCE_GLOBAL_ARA_SDK_PATH)
+    include(FetchContent)
+    FetchContent_Declare(ARA_SDK
+        GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
+        GIT_TAG releases/2.2.0
+        GIT_SHALLOW TRUE
+        GIT_SUBMODULES ARA_API ARA_Library
+        GIT_SUBMODULES_RECURSE FALSE)
+    FetchContent_MakeAvailable(ARA_SDK)   # no CMakeLists.txt in the SDK root: this only downloads it
+    set(JUCE_GLOBAL_ARA_SDK_PATH "${ara_sdk_SOURCE_DIR}" CACHE PATH "ARA SDK (umbrella ARA_SDK folder)" FORCE)
+endif()
+if(POLYTUNE_ARA AND NOT EXISTS "${JUCE_GLOBAL_ARA_SDK_PATH}/ARA_API/ARAInterface.h")
+    message(FATAL_ERROR "ARA SDK not found at '${JUCE_GLOBAL_ARA_SDK_PATH}' (expected ARA_API/ARAInterface.h)")
+endif()
+
 # JUCE: use a local checkout if JUCE_DIR is given, otherwise fetch it.
 if(DEFINED JUCE_DIR)
     add_subdirectory(${JUCE_DIR} JUCE)
@@ -41,6 +62,12 @@ juce_add_plugin(PolyTune
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
+    # ARA 2: the host hands PolyTune each clip's audio (audio sources / playback regions). Non-ARA
+    # hosts load the same VST3 / AU as a normal effect.
+    IS_ARA_EFFECT ${POLYTUNE_ARA}
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes
+    ARA_DOCUMENT_ARCHIVE_ID "\"com.rondell.polytune.aradocumentarchive.1\""
+    ARA_FACTORY_ID "\"com.rondell.polytune.arafactory\""
     VST3_CATEGORIES Fx Pitch Shift
     AU_MAIN_TYPE kAudioUnitType_MusicEffect)
 
@@ -53,7 +80,10 @@ target_sources(PolyTune PRIVATE
     # Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch)
     src/plugin/PluginProcessorMulti.cpp
     src/plugin/MultiTrackUi.cpp
-    src/plugin/TimelineUi.cpp)
+    src/plugin/TimelineUi.cpp
+    # ARA 2 (B6): document controller, clip analysis / archive / renderer, and the plug-in side
+    src/ara/PolyTuneARA.cpp
+    src/plugin/ARAFeatures.cpp)
 
 target_include_directories(PolyTune PRIVATE src src/dsp)
 
@@ -102,4 +132,35 @@ if(POLYTUNE_HOST_TEST)
     target_include_directories(PolyTuneMultiHostTest PRIVATE src src/dsp src/plugin)
     target_compile_definitions(PolyTuneMultiHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(PolyTuneMultiHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # With ARA, the plug-in's shared code needs the ARA library's plug-in side, which JUCE compiles
+    # into each plug-in format target (juce_audio_plugin_client_ARA.cpp); the tests link it themselves.
+    if(POLYTUNE_ARA)
+        foreach(t PolyTuneHostTest PolyTuneLiveHostTest PolyTuneTimelineHostTest PolyTuneMultiHostTest)
+            target_sources(${t} PRIVATE tests/host/ara_plugin_client.cpp)
+        endforeach()
+    endif()
+
+    # ARA 2: an ARA host (JUCE's ARA hosting) that loads the built VST3 as an ARA plug-in. It does not
+    # link the plug-in code (only NoteSession, to edit an archive the way a saved project carries it).
+    if(POLYTUNE_ARA)
+        juce_add_console_app(PolyTuneARAHostTest PRODUCT_NAME "PolyTuneARAHostTest")
+        target_sources(PolyTuneARAHostTest PRIVATE tests/host/ara_host_test.cpp src/notes/NoteSession.cpp)
+        target_include_directories(PolyTuneARAHostTest PRIVATE src src/dsp src/notes)
+        target_compile_definitions(PolyTuneARAHostTest PRIVATE
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+            JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_ARA=1
+            POLYTUNE_VST3_PATH="$<TARGET_FILE_DIR:PolyTune>/VST3/PolyTune.vst3")
+        target_link_libraries(PolyTuneARAHostTest PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_recommended_config_flags)
+        add_dependencies(PolyTuneARAHostTest PolyTune_VST3)
+
+        # ARA 2 in process: the real processor + Note Editor bound to an ARA document (clip shown,
+        # host selection, status line, editor edits -> clip).
+        juce_add_console_app(PolyTuneARAEditorTest PRODUCT_NAME "PolyTuneARAEditorTest")
+        target_sources(PolyTuneARAEditorTest PRIVATE tests/host/ara_editor_test.cpp tests/host/ara_plugin_client.cpp)
+        target_include_directories(PolyTuneARAEditorTest PRIVATE src src/dsp src/plugin)
+        target_compile_definitions(PolyTuneARAEditorTest PRIVATE
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_ARA=1)
+        target_link_libraries(PolyTuneARAEditorTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+    endif()
 endif()

@@ -13,6 +13,7 @@
 #include "MonoTuner.h"
 #include "PolyTuner.h"
 #include "notes/TimeStretch.h"
+#include "notes/OfflineRender.h"
 
 namespace pn = polytune::notes;
 
@@ -828,87 +829,24 @@ bool PolyTuneProcessor::renderOfflineImpl (double t0, double t1, juce::AudioBuff
 {
     rate = audioStore.sampleRate();
     if (rate <= 0 || ! (t1 > t0) || t0 < 0.0 || t1 - t0 > 30.0 * 60.0) return false;
-    const int mode = (int) param (apvts, "mode");
-    std::unique_ptr<polytune::TunerEngine> eng;
-    if (hq)
-    {   // RENDER HQ: the phase vocoder with an 8192-sample window (one voice in mono mode)
-        auto pt = std::make_unique<polytune::PolyTuner>();
-        pt->setQuality (2);
-        eng = std::move (pt);
-    }
-    else if (mode == 0) eng = std::make_unique<polytune::MonoTuner>();
-    else { auto pt = std::make_unique<polytune::PolyTuner>(); pt->setQuality ((int) param (apvts, "quality")); eng = std::move (pt); }
-    const int block = 512;
-    eng->prepare ((double) rate, block);
-    polytune::TunerParams p;
-    buildParams (p);
-    p.useMidiTargets = false;   // no MIDI while rendering offline
-    if (hq && mode == 0) p.maxVoices = 1;
-    p.hooks = &noteHooks.overrideOnly();
-    const auto baseMask = p.pitchClassMask, baseBypass = p.pitchClassBypass;   // Phase 3: CHORD TARGETS
-    const int lat = eng->latencySamples();
+    // The engine loop is shared with the ARA playback renderer (notes/OfflineRender.h).
+    pn::OfflineRenderSettings st;
+    st.mode = (int) param (apvts, "mode");
+    st.quality = (int) param (apvts, "quality");
+    st.hq = hq;
+    buildParams (st.params);
+    st.mix = param (apvts, "mix") * 0.01f;
+    st.gain = juce::Decibels::decibelsToGain (param (apvts, "output"));
+    st.edgeFade = (int) (0.005 * rate);
+    st.character = characterSettings (false);   // ==== CHARACTER (F4): the lead's character ====
+    const auto baseMask = st.params.pitchClassMask, baseBypass = st.params.pitchClassBypass;   // Phase 3: CHORD TARGETS
     const int64_t s0 = (int64_t) std::llround (t0 * rate), s1 = (int64_t) std::llround (t1 * rate);
-    const int64_t pre = (int64_t) (rate / 2);
-    const int len = (int) (s1 - s0);
-    out.setSize (1, len);
+    out.setSize (1, (int) (s1 - s0));
     out.clear();
-    float* o = out.getWritePointer (0);
-    const float w = param (apvts, "mix") * 0.01f;
-    const float g = juce::Decibels::decibelsToGain (param (apvts, "output"));
-    std::vector<float> buf ((size_t) block);
-    // ==== CHARACTER (F4): the lead's character, on the tuned / dry mix like the live path ====
-    const auto chr = characterSettings (false);
-    const bool chrOn = ! chr.neutral();
-    polytune::VoiceCharacter chrFx;
-    std::vector<float> dryLine;   // the input, delayed by the engine latency (ring of lat + block)
-    if (chrOn)
-    {
-        chrFx.prepare ((double) rate, true);
-        dryLine.assign ((size_t) (lat + block), 0.0f);
-    }
-    size_t dryPos = 0;
-    // ==== end of CHARACTER ====
-    for (int64_t idx = s0 - pre; idx < s1 + lat; idx += block)
-    {
-        const double t = (double) idx / rate;
-        storePlayback.read (audioStore, t, buf.data(), block);   // timing edits / chosen takes included
-        if (chrOn)   // ==== CHARACTER (F4): keep the input for the dry part of the mix ====
-            for (int i = 0; i < block; ++i) dryLine[(dryPos + (size_t) lat + (size_t) i) % dryLine.size()] = buf[(size_t) i];
-        p.blockStartTime = t;
-        multiChordTargetsAt (p, t, baseMask, baseBypass);         // Phase 3: CHORD TARGETS
-        eng->process (buf.data(), block, p);
-        if (chrOn)   // ==== CHARACTER (F4) ====
-        {
-            for (int i = 0; i < block; ++i)
-            {
-                const float d = dryLine[(dryPos + (size_t) i) % dryLine.size()];
-                buf[(size_t) i] = w * buf[(size_t) i] + (1.0f - w) * d;
-            }
-            dryPos = (dryPos + (size_t) block) % dryLine.size();
-            float* chs[1] { buf.data() };
-            chrFx.process (chs, 1, block, chr, polytune::characterHint (*eng, p.transposeSemis, p.referenceA4),
-                           polytune::characterHintDelay (lat, ! hq && mode == 0, (double) rate));
-        }
-        for (int i = 0; i < block; ++i)
-        {
-            const int64_t outIdx = idx + i - lat;   // output sample i is the input from `lat` samples earlier
-            if (outIdx < s0 || outIdx >= s1) continue;
-            o[outIdx - s0] = buf[(size_t) i];
-        }
-    }
-    if (w < 0.999f && ! chrOn)   // (CHARACTER on: the dry part was mixed in above)
-    {
-        std::vector<float> d ((size_t) len);
-        storePlayback.read (audioStore, t0, d.data(), len);
-        for (int i = 0; i < len; ++i) o[i] = w * o[i] + (1.0f - w) * d[(size_t) i];
-    }
-    const int fade = juce::jmin (len / 2, (int) (0.005 * rate));
-    for (int i = 0; i < len; ++i)
-    {
-        float f = g;
-        if (i < fade) f *= (float) i / (float) fade;
-        if (len - 1 - i < fade) f *= (float) (len - 1 - i) / (float) fade;
-        o[i] *= f;
-    }
-    return true;
+    const double r = (double) rate;
+    return pn::renderCorrected ([this, r] (int64_t idx, float* dst, int len)
+                                { storePlayback.read (audioStore, (double) idx / r, dst, len); },   // timing edits / chosen takes included
+                                r, s0, s1, st, &noteHooks.overrideOnly(), out.getWritePointer (0),
+                                [this, baseMask, baseBypass] (polytune::TunerParams& p, double t)
+                                { multiChordTargetsAt (p, t, baseMask, baseBypass); });      // Phase 3: CHORD TARGETS
 }

@@ -1357,11 +1357,13 @@ NoteSession& NoteSession::operator= (const NoteSession& o)
     OverrideStore* keep = store_;
     cfg_ = o.cfg_; frames_ = o.frames_; notes_ = o.notes_; nextId_ = o.nextId_;
     wave_ = o.wave_; waveValid_ = o.waveValid_; waveTakeOpen_ = false; waveTakeLast_ = 0;
-    revision_ = o.revision_ + 1; tableVersion_ = o.tableVersion_; dirty_ = o.dirty_;
+    // Revisions only ever grow: an object that is assigned another session (e.g. the Note Editor's
+    // working copy loading another ARA clip) must look changed to whoever compares them.
+    revision_ = std::max (revision_, o.revision_) + 1; tableVersion_ = o.tableVersion_; dirty_ = o.dirty_;
     dirty0_ = o.dirty0_; dirty1_ = o.dirty1_; takeOpen_ = false; takeLast_ = 0.0;
     tableDirty_ = true; store_ = keep; // a copy never publishes into the source's store
-    materialRevision_ = o.materialRevision_ + 1;
-    coverage_ = o.coverage_; coverageRevision_ = o.coverageRevision_ + 1;
+    materialRevision_ = std::max (materialRevision_, o.materialRevision_) + 1;
+    coverage_ = o.coverage_; coverageRevision_ = std::max (coverageRevision_, o.coverageRevision_) + 1;
     return *this;
 }
 

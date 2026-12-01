@@ -16,6 +16,7 @@
 #include "ImportJob.h"
 #include "NoteSession.h"
 #include "OverrideTable.h"
+#include "OfflineRender.h"   // the shared offline render loop (also CHARACTER)
 #include "../link/InstanceRegistry.h"
 
 #include <atomic>
@@ -36,6 +37,7 @@ public:
         polytune::TunerParams params;       // the instance's settings (detection, retune, ...)
         float mix = 1.0f, outGain = 1.0f;
         bool hq = false;                    // RENDER HQ (A6)
+        polytune::CharacterSettings character;   // CHARACTER (F4): the lead's voice character
     };
     struct FileResult { juce::File in, out; bool ok = false; juce::String error; int notes = 0, corrected = 0; };
 
@@ -140,52 +142,33 @@ private:
         hooks.st = &store;
         prog (0.72f);
 
-        // ---- render (as PolyTuneProcessor::renderOffline, reading the file's audio) ----
+        // ---- render: the shared offline loop (notes/OfflineRender.h), reading the file's audio ----
         const int rate = r.audioRate;
-        std::unique_ptr<polytune::TunerEngine> eng;
-        if (settings_.hq) { auto pt = std::make_unique<polytune::PolyTuner>(); pt->setQuality (2); eng = std::move (pt); }   // RENDER HQ
-        else if (settings_.mode == 0) eng = std::make_unique<polytune::MonoTuner>();
-        else { auto pt = std::make_unique<polytune::PolyTuner>(); pt->setQuality (settings_.quality); eng = std::move (pt); }
-        const int block = 512;
-        eng->prepare ((double) rate, block);
-        polytune::TunerParams p = settings_.params;
-        if (settings_.hq && settings_.mode == 0) p.maxVoices = 1;
-        p.pitchClassMask = mask;
-        p.pitchClassBypass = {};
-        p.useMidiTargets = false;
-        p.hooks = &hooks;
-        const int lat = eng->latencySamples();
         const auto& audio = r.audio;
         const int64_t len = (int64_t) audio.size();
-        const int64_t pre = (int64_t) (rate / 2);
+        OfflineRenderSettings rs;
+        rs.mode = settings_.mode; rs.quality = settings_.quality; rs.hq = settings_.hq;
+        rs.params = settings_.params;
+        rs.params.pitchClassMask = mask;
+        rs.params.pitchClassBypass = {};
+        rs.mix = settings_.mix; rs.gain = settings_.outGain;
+        rs.edgeFade = (int) (0.005 * rate);
+        rs.character = settings_.character;
         juce::AudioBuffer<float> outBuf (1, (int) len);
         outBuf.clear();
-        float* o = outBuf.getWritePointer (0);
-        std::vector<float> buf ((size_t) block);
+        const double t0 = r.t0;
+        const double total = (double) (len + (int64_t) (rate / 2)) + 1.0;
         int64_t blocksDone = 0;
-        for (int64_t idx = -pre; idx < len + lat; idx += block)
-        {
-            if (threadShouldExit()) { fr.error = "Cancelled"; return; }
-            for (int i = 0; i < block; ++i) { const int64_t k = idx + i; buf[(size_t) i] = k >= 0 && k < len ? audio[(size_t) k] : 0.0f; }
-            p.blockStartTime = r.t0 + (double) idx / rate;
-            eng->process (buf.data(), block, p);
-            for (int i = 0; i < block; ++i)
-            {
-                const int64_t outIdx = idx + i - lat;
-                if (outIdx >= 0 && outIdx < len) o[outIdx] = buf[(size_t) i];
-            }
-            if ((++blocksDone & 63) == 0) prog (0.72f + 0.25f * (float) (idx + pre) / (float) (len + lat + pre));
-        }
-        const float w = settings_.mix, g = settings_.outGain;
-        if (w < 0.999f) for (int64_t i = 0; i < len; ++i) o[i] = w * o[i] + (1.0f - w) * audio[(size_t) i];
-        const int64_t fade = std::min<int64_t> (len / 2, (int64_t) (0.005 * rate));
-        for (int64_t i = 0; i < len; ++i)
-        {
-            float fct = g;
-            if (i < fade) fct *= (float) i / (float) fade;
-            if (len - 1 - i < fade) fct *= (float) (len - 1 - i) / (float) fade;
-            o[i] *= fct;
-        }
+        const bool ok = renderCorrected ([&audio, len] (int64_t s0, float* dst, int n)
+                                         { for (int i = 0; i < n; ++i) { const int64_t k = s0 + i; dst[i] = k >= 0 && k < len ? audio[(size_t) k] : 0.0f; } },
+                                         (double) rate, 0, len, rs, &hooks, outBuf.getWritePointer (0),
+                                         [&] (polytune::TunerParams& pp, double t)
+                                         {
+                                             pp.blockStartTime = t0 + t;
+                                             if ((++blocksDone & 63) == 0) prog (0.72f + 0.25f * (float) juce::jlimit (0.0, 1.0, (t * rate + rate / 2) / total));
+                                         },
+                                         [this] { return threadShouldExit(); });
+        if (! ok) { fr.error = threadShouldExit() ? "Cancelled" : "Render failed"; return; }
         fr.out = outputFileFor (settings_.outFolder, fr.in);
         if (! writeWav (fr.out, outBuf, rate)) { fr.error = "Could not write " + fr.out.getFullPathName(); return; }
         fr.ok = true;

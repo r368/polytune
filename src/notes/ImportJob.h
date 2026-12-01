@@ -15,6 +15,7 @@
 #include "../dsp/MonoTuner.h"
 #include "../dsp/PolyTuner.h"
 #include "Aligner.h"
+#include "AudioStore.h"
 #include "PitchCapture.h"
 
 #include <atomic>

@@ -518,6 +518,7 @@ bool PolyTuneProcessor::startBatch (const juce::Array<juce::File>& files, const 
     st.mix = rawParam (apvts, "mix") * 0.01f;
     st.outGain = juce::Decibels::decibelsToGain (rawParam (apvts, "output"));
     st.hq = hqExport.load();   // timeline features: RENDER HQ (A6) applies to batch renders too
+    st.character = characterSettings (false);   // ==== CHARACTER (F4): the lead's character ====
     lastBatchResults.clear();
     batchJob = std::make_unique<polytune::notes::BatchJob> (std::move (st));
     batchJob->startThread();

@@ -47,6 +47,9 @@ private:
 };
 
 class PolyTuneEditor : public juce::AudioProcessorEditor
+                     #if JucePlugin_Enable_ARA
+                      , public juce::AudioProcessorEditorARAExtension   // ARA 2: the host sends its clip selection while this is open
+                     #endif
 {
 public:
     explicit PolyTuneEditor (PolyTuneProcessor&);
