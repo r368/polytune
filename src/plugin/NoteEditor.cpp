@@ -17,7 +17,7 @@ namespace
     juce::String centsText (float midi)
     {
         const int c = (int) std::lround ((midi - std::round (midi)) * 100.0f);
-        if (c == 0) return "±0c";
+        if (c == 0) return juce::String (juce::CharPointer_UTF8 ("\xc2\xb1" "0c"));
         return (c > 0 ? "+" : juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92"))) + juce::String (std::abs (c)) + "c";
     }
 
@@ -311,7 +311,12 @@ void PianoRoll::snapSelectionToScale()
 {
     const bool was = snapToScale;
     snapToScale = true;     // always the scale here, whatever the drag-snap setting is
-    editSelection ([this] (auto& s, const Note& n) { s.setEditedPitch (n.id, snapPitch (n.originalCentre)); });
+    editSelection ([this] (auto& s, const Note& n)
+    {
+        // Phase 3 (C8): with SNAP: CHORD TONES, notes under a chord go to its nearest chord tone
+        const double a = n.stableEnd > n.stableStart ? n.stableStart : n.start, b = n.stableEnd > n.stableStart ? n.stableEnd : n.end;
+        s.setEditedPitch (n.id, proc.chordSnap.load() ? proc.snapToChordOrScale (n.originalCentre, a, b) : snapPitch (n.originalCentre));
+    });
     snapToScale = was;
     if (onInfo) onInfo ("Snapped " + juce::String (selection.empty() ? "all notes" : juce::String ((int) selection.size()) + " notes")
                         + " to the scale. Fine-tune any note with Alt+drag or the PITCH CENTER tool.");
@@ -589,6 +594,11 @@ void PianoRoll::timerCallback()
     if (daw) changed = true;
     if (changed || proc.noteHooks.captureArmed.load() || pv >= 0.0 || wasPreviewing) repaint();
     wasPreviewing = pv >= 0.0;
+    if (viewStart != lastViewStart || pxPerSec != lastPxPerSec)   // Phase 3: the chord lane follows the view
+    {
+        lastViewStart = viewStart; lastPxPerSec = pxPerSec;
+        if (onViewChanged) onViewChanged();
+    }
 }
 
 //==============================================================================
@@ -960,6 +970,7 @@ void PianoRoll::paint (juce::Graphics& g)
             norm = 1.0f / (pk * 1.41f);
         }
 
+        paintPeerUnderlay (g, viewStart, tEnd);   // Phase 3 (C7): linked tracks behind this one
         for (const auto& n : s.notes())
             if (n.end >= viewStart && n.start <= tEnd && selection.count (n.id) == 0)
                 paintNote (g, n, solo, norm);
@@ -968,6 +979,7 @@ void PianoRoll::paint (juce::Graphics& g)
                 paintNote (g, n, solo, norm);
 
         paintThroughLines (g, s, viewStart, tEnd);
+        paintGuideOverlay (g, viewStart, tEnd);   // Phase 3 (C5): MIDI guide outlines
     }
 
     const float px = xForTime (proc.playheadSeconds.load());
@@ -1664,7 +1676,7 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     playBtn.setTooltip ("Play from PolyTune's own playhead (click the time ruler to place it). Space bar works too.");
     playBtn.onClick = [this] { roll.togglePlayback(); };
     roll.onPlaybackChanged = [this] { updatePlayButton(); };
-    playTimer.fn = [this] { updatePlayButton(); pollStatus(); };
+    playTimer.fn = [this] { updatePlayButton(); pollStatus(); pollMulti(); };
     playTimer.startTimerHz (10);
 
     captureBtn.setColour (juce::TextButton::buttonOnColourId, colours::accent2.withAlpha (0.45f));
@@ -1909,6 +1921,8 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
         inspector.addRow (R { { importStatus }, { -1 }, 40 });
     }
 
+    buildMultiInspector();   // Phase 3 multi-track: MIDI GUIDE, CHORD TRACK, LINK, MATCH TO LEAD, BATCH
+
     header ("EXPORT (drag a tile into the DAW, or click to save)");
     {
         bendB = &button ("MIDI WITH PITCH BEND", true);
@@ -2035,7 +2049,7 @@ bool NoteEditorPanel::importFile (const juce::File& f)
 
 bool NoteEditorPanel::isInterestedInFileDrag (const juce::StringArray& files)
 {
-    for (auto& f : files) if (isAudioFile (juce::File (f))) return true;
+    for (auto& f : files) if (isAudioFile (juce::File (f)) || isMidiFile (juce::File (f))) return true;   // Phase 3: .mid = MIDI guide
     return false;
 }
 
@@ -2044,16 +2058,20 @@ void NoteEditorPanel::filesDropped (const juce::StringArray& files, int, int)
     dropHover = false;
     repaint();
     for (auto& f : files)
+        if (isMidiFile (juce::File (f))) { importMidiGuideFile (juce::File (f)); return; }   // Phase 3: MIDI guide
+    for (auto& f : files)
         if (isAudioFile (juce::File (f))) { importFile (juce::File (f)); return; }
 }
 
 void NoteEditorPanel::chooseImportFile()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Import audio into the note editor", juce::File(), "*.wav;*.wave;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
+    chooser = std::make_unique<juce::FileChooser> ("Import audio (or a MIDI guide) into the note editor", juce::File(), "*.wav;*.wave;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.mid;*.midi");
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                           [safe = juce::Component::SafePointer<NoteEditorPanel> (this)] (const juce::FileChooser& fc)
     {
-        if (safe != nullptr && fc.getResult().existsAsFile()) safe->importFile (fc.getResult());
+        if (safe == nullptr || ! fc.getResult().existsAsFile()) return;
+        if (isMidiFile (fc.getResult())) safe->importMidiGuideFile (fc.getResult());   // Phase 3: MIDI guide
+        else safe->importFile (fc.getResult());
     });
 }
 
@@ -2158,6 +2176,12 @@ void NoteEditorPanel::paintOverChildren (juce::Graphics& g)
     g.setColour (colours::accent);
     g.drawRoundedRectangle (r, 8.0f, 2.0f);
     g.setFont (juce::FontOptions (18.0f, juce::Font::bold));
+    if (dropIsMidi)   // Phase 3: a MIDI guide
+    {
+        g.drawFittedText ("Drop to load this MIDI file as the guide melody: the notes snap to it (selected notes only, if any are selected)."
+                          "\nPlacement and tempo: see MIDI GUIDE on the right.", r.toNearestInt(), juce::Justification::centred, 3);
+        return;
+    }
     const bool atCursor = placeC == nullptr || placeC->getSelectedId() == 1;
     g.drawFittedText ("Drop to import: the notes appear " + juce::String (atCursor ? "at the DAW cursor (" + juce::String (proc.playheadSeconds.load(), 2) + " s)" : "at 0:00")
                       + "\nPut the DAW cursor at the clip start first. AUTO-ALIGN fixes small offsets on the first playback.",
@@ -2204,5 +2228,6 @@ void NoteEditorPanel::resized()
     auto side = area.removeFromRight (252).reduced (4, 4);
     inspectorView.setBounds (side);
     inspector.setSize (side.getWidth() - inspectorView.getScrollBarThickness(), inspector.contentHeight());
+    layoutChordLane (area);   // Phase 3 (C8): the chord lane above the notes
     roll.setBounds (area.reduced (0, 4));
 }

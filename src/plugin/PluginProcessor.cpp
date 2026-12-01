@@ -4,6 +4,7 @@
 #include "PolyTuner.h"
 #include "notes/NoteTools.h"
 #include "live/HarmonyEngine.h"
+#include "notes/BatchJob.h"   // Phase 3 multi-track (batch)
 
 namespace
 {
@@ -206,6 +207,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("leadLevel"), "Lead Level",
                     NormalisableRange<float> (-60.0f, 6.0f, 0.1f, 2.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
 
+    // ---- Phase 3 multi-track: CHORD TARGETS (the live auto-tune follows the chord track) ----
+    p.push_back (std::make_unique<AudioParameterBool> (pid ("chordTargets"), "Chord Targets", false));
     // ==== Timeline features: A5 TRACKING (appended, so existing automation indices stay) ====
     p.push_back (std::make_unique<AudioParameterChoice> (pid ("tracking"), "Tracking",
                     StringArray { "Off", "Tuned (Low Latency)", "Dry" }, 0));
@@ -256,6 +259,7 @@ PolyTuneProcessor::PolyTuneProcessor()
     audioFolder = polytune::notes::AudioSidecar::defaultFolder();
     exportFolder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("PolyTune Exports");
     timelineInit();         // ==== timeline features (TimelineFeatures.cpp) ====
+    multiInit();            // Phase 3 multi-track: LINK registry, chord table
     startTimerHz (30);
 }
 
@@ -263,6 +267,7 @@ void PolyTuneProcessor::timerCallback()
 {
     pollNoteEditorJobs();   // note editor backend: imports, saved-audio loading, auto-align
     pollTimelineFeatures(); // ==== timeline features: takes, clip follow, beat lock, from-store playback ====
+    pollMultiTrack();       // Phase 3 multi-track: chord recording, LINK sync, batch
     handleAsyncControl();   // live features: MIDI learn / CC values / scene recalls
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
@@ -300,6 +305,7 @@ void PolyTuneProcessor::timerCallback()
 PolyTuneProcessor::~PolyTuneProcessor()
 {
     stopTimer();
+    multiShutdown();                                     // Phase 3 multi-track: leave the LINK registry, stop the batch
     importJob.reset();                                   // stops the import thread
     audioLoadCancel.store (true);
     if (audioLoadThread.joinable()) audioLoadThread.join();
@@ -431,6 +437,19 @@ std::array<bool, 12> PolyTuneProcessor::currentMask() const
     return mask;
 }
 
+// Phase 3 multi-track: the pitch classes of any key / scale (Custom = the custom notes).
+std::array<bool, 12> PolyTuneProcessor::maskForKeyScale (int key, int scaleIdx) const
+{
+    std::array<bool, 12> mask {};
+    scaleIdx = juce::jlimit (0, (int) scales().size() - 1, scaleIdx);
+    const auto& sc = scales()[(size_t) scaleIdx];
+    if (sc.steps.empty())
+        for (int i = 0; i < 12; ++i) mask[(size_t) i] = getF (apvts, ("note" + juce::String (i)).toRawUTF8()) > 0.5f;
+    else
+        for (int s : sc.steps) mask[(size_t) ((((key + s) % 12) + 12) % 12)] = true;
+    return mask;
+}
+
 std::array<bool, 12> PolyTuneProcessor::currentBypass() const
 {
     std::array<bool, 12> b {};
@@ -505,6 +524,7 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         if (m.isNoteOn()) midiHeld[(size_t) m.getNoteNumber()] = true;
         else if (m.isNoteOff()) midiHeld[(size_t) m.getNoteNumber()] = false;
         else if (m.isAllNotesOff() || m.isAllSoundOff()) midiHeld.fill (false);
+        if (m.isNoteOnOrOff() || m.isAllNotesOff() || m.isAllSoundOff()) multiMidiHeldChanged (meta.samplePosition);   // Phase 3: CHORD REC
         handleLiveMidi (m);   // MIDI learn / mapped CCs / program change -> scene
     }
     for (int i = 0; i < 128; ++i) midiHeldForGui[(size_t) i].store (midiHeld[(size_t) i], std::memory_order_relaxed);
@@ -530,11 +550,12 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     transportPlaying.store (playing, std::memory_order_relaxed);
     if (auto* ph = getPlayHead())   // note editor: tempo for MIDI export
         if (auto pos = ph->getPosition())
-            if (auto bpm = pos->getBpm()) if (*bpm > 1.0) hostBpm.store (*bpm, std::memory_order_relaxed);
+            if (auto bpm = pos->getBpm()) if (*bpm > 1.0) { hostBpm.store (*bpm, std::memory_order_relaxed); hostBpmKnown.store (true, std::memory_order_relaxed); }
     // The DAW's position, also while stopped (so the editor's playhead can snap to where the
     // DAW's cursor was put).
     if (timeKnown) playheadSeconds.store (blockTime, std::memory_order_relaxed);
     params.blockStartTime = blockTime;
+    multiAfterTimeline (params, playing, blockTime, numSamples);   // Phase 3: CHORD REC events, CHORD TARGETS
     if (playing)
     {
         noteHooks.onInputAudio (blockTime, buffer.getReadPointer (0), numSamples, currentRate); // waveform for the note editor
@@ -594,6 +615,7 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         // note edits of an earlier take ====
         if (playing && trackState == 1) params.hooks = ch == 0 ? static_cast<polytune::PitchHooks*> (&trackCaptureHooks) : &trackNoHooks;
         else if (playing && takeArmed.load (std::memory_order_relaxed)) params.hooks = &trackNoHooks;
+        else if (playing && ch == 0 && storePlayback.active()) params.hooks = &planFilterHooks;
         // ==== end of timeline features ====
         engineFor (mode, activeQuality, ch)->process (buffer.getWritePointer (ch), numSamples, params);
     }
@@ -939,6 +961,7 @@ void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& pa
     polytune::TunerParams pp = params;
     pp.hooks = &noteHooks.overrideOnly();       // apply the note edits, never capture
     pp.blockStartTime = previewRead;
+    multiChordTargetsAt (pp, previewRead, params.pitchClassMask, params.pitchClassBypass);   // Phase 3: CHORD TARGETS
     eng->process (pb, n, pp);
 
     // Output time of this block = input time - latency.
@@ -994,6 +1017,7 @@ void PolyTuneProcessor::getStateInformation (juce::MemoryBlock& destData)
         state.setProperty ("audioId", audioId, nullptr);
         audioIdHandedOut = true;
     }
+    multiSaveState (state);   // Phase 3 multi-track: guide, chord track, LINK settings
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -1013,6 +1037,7 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
             state.removeProperty ("audioId", nullptr);
             loadTimelineState (state);   // ==== timeline features: takes, beat lock, options ====
             if (savedId.isNotEmpty()) startAudioLoad (savedId);
+            multiLoadState (state);   // Phase 3 multi-track (removes its properties)
             apvts.replaceState (state);
 
             juce::MemoryBlock mb;

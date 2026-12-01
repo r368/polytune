@@ -103,7 +103,22 @@ public:
     float snapPitch (float midi) const;
     static juce::String toolName (Tool);
 
+    // ---- Phase 3 multi-track (drawing in MultiTrackUi.cpp) ----
+    double viewStartTime() const noexcept { return viewStart; }
+    double pixelsPerSecond() const noexcept { return pxPerSec; }
+    static constexpr float keysWidth() noexcept { return keysW; }
+    bool showGuide = true;                 // C5: MIDI guide notes as outlines
+    bool showPeers = true;                 // C7: notes of the linked tracks as faded blobs
+    std::set<uint64_t> hiddenPeers;        // C7: linked tracks (LinkNode ids) not drawn
+    std::function<void()> onViewChanged;   // the chord lane follows the view
+    // ---- end Phase 3 multi-track ----
+
 private:
+    // ---- Phase 3 multi-track (MultiTrackUi.cpp) ----
+    void paintPeerUnderlay (juce::Graphics&, double t0, double t1);   // C7, caller holds the session lock
+    void paintGuideOverlay (juce::Graphics&, double t0, double t1);   // C5
+    double lastViewStart = -1.0, lastPxPerSec = -1.0;
+    // ---- end Phase 3 multi-track ----
     void timerCallback() override;
     float xForTime (double t) const;
     double timeForX (float x) const;
@@ -193,9 +208,27 @@ private:
     std::vector<Row> rows;
 };
 
+class ChordLane;   // Phase 3 (C8), MultiTrackUi.h
+
 class NoteEditorPanel : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
+    // ---- Phase 3 multi-track (MultiTrackUi.cpp): MIDI guide, chord lane, LINK, MATCH TO LEAD, BATCH ----
+    struct MultiUi;
+    MultiUi& multiUi() { return *multi; }
+    static bool isMidiFile (const juce::File&);
+    bool importMidiGuideFile (const juce::File&);     // IMPORT MIDI (button / drop): uses the GUIDE settings
+    ChordLane& chordLane();
+    void pollMulti();                                 // the panel's 10 Hz timer (public for tests)
+private:
+    struct MultiUiDeleter { void operator() (MultiUi*) const; };
+    std::unique_ptr<MultiUi, MultiUiDeleter> multi;
+    void buildMultiInspector();
+    void layoutChordLane (juce::Rectangle<int>& area);
+    bool dropIsMidi = false;
+public:
+    // ---- end Phase 3 multi-track ----
+
     explicit NoteEditorPanel (PolyTuneProcessor& p);
     ~NoteEditorPanel() override;
     void resized() override;
@@ -205,7 +238,13 @@ public:
     // IMPORT AUDIO by dropping a file on the editor.
     bool isInterestedInFileDrag (const juce::StringArray& files) override;
     void filesDropped (const juce::StringArray& files, int x, int y) override;
-    void fileDragEnter (const juce::StringArray&, int, int) override { dropHover = true; repaint(); }
+    void fileDragEnter (const juce::StringArray& f, int, int) override
+    {
+        dropHover = true;
+        dropIsMidi = false;   // Phase 3: a MIDI guide gets its own drop text
+        for (auto& x : f) if (isMidiFile (juce::File (x))) dropIsMidi = true;
+        repaint();
+    }
     void fileDragExit (const juce::StringArray&) override { dropHover = false; repaint(); }
     static bool isAudioFile (const juce::File&);
 

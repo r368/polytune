@@ -3113,8 +3113,22 @@ void NoteSession::rebuildTimingMap() const
     for (const Note& n : notes_)
         if (n.isTimed() && n.end > n.start)
         {
+            // slope-1 pads of up to 30 ms outside the note (its attack / release tail move with it, and
+            // the stretch or squeeze of the gap stays clear of the onset), never closer than halfway
+            // to another note
+            double padA = 0.03, padB = 0.03;
+            for (const Note& o : notes_)
+            {
+                if (o.id == n.id) continue;
+                if (o.end <= n.start + 1.0e-9) padA = std::min (padA, 0.5 * (n.start - o.end));
+                if (o.outEnd() <= n.outStart() + 1.0e-9) padA = std::min (padA, 0.5 * (n.outStart() - o.outEnd()));
+                if (o.start >= n.end - 1.0e-9) padB = std::min (padB, 0.5 * (o.start - n.end));
+                if (o.outStart() >= n.outEnd() - 1.0e-9) padB = std::min (padB, 0.5 * (o.outStart() - n.outEnd()));
+            }
+            if (padA > 0.002) pts.push_back ({ n.start - padA, n.outStart() - padA });
             pts.push_back ({ n.start, n.outStart() });
             pts.push_back ({ n.end, n.outEnd() });
+            if (padB > 0.002) pts.push_back ({ n.end + padB, n.outEnd() + padB });
             sig = fnvMix (fnvMix (fnvMix (fnvMix (fnvMix (sig, (double) n.id), n.start), n.end), n.timeIn), n.timeOut);
         }
     timingSig_ = sig;

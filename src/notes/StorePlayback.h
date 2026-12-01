@@ -127,6 +127,16 @@ public:
         }
         readers_.fetch_sub (1, std::memory_order_seq_cst);
     }
+    // true if a region (with its fades) covers DAW time t (audio thread: what is heard there is not
+    // the live input, so the live capture must not record it)
+    bool covers (double t) const noexcept
+    {
+        readers_.fetch_add (1, std::memory_order_seq_cst);
+        const StorePlan* p = current_.load (std::memory_order_seq_cst);
+        const bool c = p != nullptr && p->rate > 0 && p->regionAt ((int64_t) std::llround (t * (double) p->rate)) != nullptr;
+        readers_.fetch_sub (1, std::memory_order_seq_cst);
+        return c;
+    }
     bool active() const noexcept
     {
         const StorePlan* p = current_.load (std::memory_order_acquire);

@@ -66,7 +66,19 @@ inline void renderWarped (const SourceReader& readSrc, const PiecewiseMap& outTo
         if (havePrev)
         {
             const int64_t natural = prevA + H;
-            if (natural >= nominal - tol && natural <= nominal + tol) a = natural;   // perfect match available
+            if (natural == nominal) a = natural;
+            else if (natural >= nominal - tol && natural <= nominal + tol)
+            {
+                // perfect match available - unless one side is silence: then the map's own position
+                // keeps onsets and note ends on time (no drift of up to tol into or out of a note)
+                readSrc (natural, nat.data(), L);
+                readSrc (nominal, seg.data(), L);
+                double en = 0.0, eo = 0.0;
+                for (int i = 0; i < L; ++i) { en += (double) nat[(size_t) i] * nat[(size_t) i]; eo += (double) seg[(size_t) i] * seg[(size_t) i]; }
+                const double quiet = 1.0e-7 * L;   // RMS ~ -70 dBFS
+                // ... or the two see different amounts of an onset / note end (a transient inside the frame)
+                a = (en < quiet || eo < quiet || en > 2.0 * eo || eo > 2.0 * en) ? nominal : natural;
+            }
             else
             {
                 readSrc (natural, nat.data(), L);

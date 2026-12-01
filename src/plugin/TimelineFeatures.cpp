@@ -56,6 +56,8 @@ namespace
 void PolyTuneProcessor::timelineInit()
 {
     trackCaptureHooks.owner = &noteHooks;
+    planFilterHooks.owner = &noteHooks;
+    planFilterHooks.plan = &storePlayback;
     for (int b = 0; b < 2; ++b)
     {
         takeRec[(size_t) b] = std::make_unique<pn::AudioStore>();
@@ -116,6 +118,7 @@ void PolyTuneProcessor::timelineInput (juce::AudioBuffer<float>& buffer, int num
 
     // ---- B4: live input over captured material, for the clip-move check (before substitution) ----
     {
+        if (followRestart.exchange (false, std::memory_order_acq_rel)) followFill = 0;
         int st = followState.load (std::memory_order_acquire);
         if (st == 4 && playing)
         {
@@ -196,7 +199,13 @@ void PolyTuneProcessor::pollTimelineFeatures()
 {
     // D9: AUTO CAPTURE stays off while a take is armed (the take is recorded and analysed by itself)
     const bool armed = takeArmed.load();
-    if (armed && ! autoCaptureSuspended && noteHooks.autoCapture.load()) { noteHooks.autoCapture.store (false); autoCaptureSuspended = true; }
+    if (armed && ! autoCaptureSuspended && noteHooks.autoCapture.load())
+    {
+        noteHooks.autoCapture.store (false);
+        autoCaptureSuspended = true;
+        std::lock_guard<std::mutex> lock (sessionMutex);
+        noteHooks.commitCoverage();   // what AUTO CAPTURE recorded so far is the earlier performance
+    }
     if (! armed && autoCaptureSuspended && ! isTakeBusy()) { noteHooks.autoCapture.store (true); autoCaptureSuspended = false; }
     pollTakes();
     pollBeatLock();
@@ -315,6 +324,7 @@ void PolyTuneProcessor::shiftMaterial (double t0, double t1, double delta, bool 
         audioStore.writeOffline (t0 + delta, a.data(), (int) a.size());
     }
     if (hasImport() && importT0 >= t0 - 1.0e-9 && importT0 <= t1) { importT0 += delta; importT1 += delta; }
+    followRestart.store (true);
     if (undoable)
         pushMaterialStep (what,
                           [this, t0, t1, delta, what] { shiftMaterial (t0 + delta, t1 + delta, -delta, false, what); },
@@ -557,6 +567,8 @@ void PolyTuneProcessor::applyTimeWarp (const pn::PiecewiseMap& w)
     matUndo.clear();
     matRedo.clear();
     planForce.store (true);
+    followRestart.store (true);                                  // B4: input collected before the move is stale
+    if (followState.load() == 2) followCooldownFor (2.0);
 }
 
 // ---- D9: takes ---------------------------------------------------------------------------------
@@ -641,6 +653,7 @@ void PolyTuneProcessor::pollTakes()
         {
             std::lock_guard<std::mutex> lock (sessionMutex);
             auto& s = noteHooks.session();
+            noteHooks.commitCoverage();
             keepUncoveredAsTakes (r.t0, r.t1);      // what was there before becomes a take too
             pn::Take k;
             k.t0 = r.t0; k.t1 = r.t0 + (double) r.audio.size() / rate; k.rate = rate;
@@ -832,6 +845,7 @@ bool PolyTuneProcessor::renderOfflineImpl (double t0, double t1, juce::AudioBuff
     p.useMidiTargets = false;   // no MIDI while rendering offline
     if (hq && mode == 0) p.maxVoices = 1;
     p.hooks = &noteHooks.overrideOnly();
+    const auto baseMask = p.pitchClassMask, baseBypass = p.pitchClassBypass;   // Phase 3: CHORD TARGETS
     const int lat = eng->latencySamples();
     const int64_t s0 = (int64_t) std::llround (t0 * rate), s1 = (int64_t) std::llround (t1 * rate);
     const int64_t pre = (int64_t) (rate / 2);
@@ -847,6 +861,7 @@ bool PolyTuneProcessor::renderOfflineImpl (double t0, double t1, juce::AudioBuff
         const double t = (double) idx / rate;
         storePlayback.read (audioStore, t, buf.data(), block);   // timing edits / chosen takes included
         p.blockStartTime = t;
+        multiChordTargetsAt (p, t, baseMask, baseBypass);         // Phase 3: CHORD TARGETS
         eng->process (buf.data(), block, p);
         for (int i = 0; i < block; ++i)
         {

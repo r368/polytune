@@ -49,7 +49,10 @@ target_sources(PolyTune PRIVATE
     src/plugin/NoteEditor.cpp
     src/plugin/PluginProcessor.cpp
     src/plugin/TimelineFeatures.cpp
-    src/plugin/PluginEditor.cpp)
+    src/plugin/PluginEditor.cpp
+    # Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch)
+    src/plugin/PluginProcessorMulti.cpp
+    src/plugin/MultiTrackUi.cpp)
 
 target_include_directories(PolyTune PRIVATE src src/dsp)
 
@@ -91,4 +94,11 @@ if(POLYTUNE_HOST_TEST)
     target_include_directories(PolyTuneTimelineHostTest PRIVATE src src/dsp src/plugin)
     target_compile_definitions(PolyTuneTimelineHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(PolyTuneTimelineHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # Phase 3 multi-track: MIDI guide, chord track, LINK (two instances), match to lead, batch
+    juce_add_console_app(PolyTuneMultiHostTest PRODUCT_NAME "PolyTuneMultiHostTest")
+    target_sources(PolyTuneMultiHostTest PRIVATE tests/host/multi_host_test.cpp)
+    target_include_directories(PolyTuneMultiHostTest PRIVATE src src/dsp src/plugin)
+    target_compile_definitions(PolyTuneMultiHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(PolyTuneMultiHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

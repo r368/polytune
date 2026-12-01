@@ -61,3 +61,8 @@ add_test(NAME harmony COMMAND test_harmony)
 # Live features: key detection from the sung pitch
 add_executable(test_keydetect live/test_keydetect.cpp)
 add_test(NAME keydetect COMMAND test_keydetect)
+
+# Phase 3 multi-track: chord track, MIDI guide snapping, MATCH TO LEAD
+add_executable(test_multi multi/test_multi.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/notes/NoteSession.cpp)
+target_link_libraries(test_multi PRIVATE Threads::Threads)
+add_test(NAME multi COMMAND test_multi)
