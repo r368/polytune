@@ -79,7 +79,58 @@ public:
             if (auto* p = chunks_[i].exchange (nullptr)) retired_.push_back ({ p, now });
         for (auto& w : written_) w.store (0, std::memory_order_relaxed);
         bytes_.store (0);
+        writes_.fetch_add (1);
     }
+
+    // Silence [t0, t1) (the chunks stay allocated). Used to move imported audio.
+    void clearRange (double t0, double t1)
+    {
+        std::lock_guard<std::mutex> l (msg_);
+        const int r = rate_.load();
+        if (r <= 0 || ! (t1 > t0)) return;
+        int64_t a = (int64_t) std::llround (t0 * (double) r), b = (int64_t) std::llround (t1 * (double) r);
+        if (a < 0) a = 0;
+        for (int64_t i = a; i < b;)
+        {
+            const int64_t sec = i / r;
+            if (sec >= kMaxSeconds) break;
+            const int64_t end = (sec + 1) * r < b ? (sec + 1) * r : b;
+            if (int16_t* c = chunks_[sec].load (std::memory_order_acquire))
+                for (int64_t k = i; k < end; ++k) c[k - sec * r] = 0;
+            i = end;
+        }
+        writes_.fetch_add (1);
+    }
+
+    // Seconds that hold written audio, ascending (for saving).
+    std::vector<int> writtenSeconds() const
+    {
+        std::vector<int> out;
+        for (int s = 0; s < kMaxSeconds; ++s)
+            if (hasAudio ((double) s) && chunks_[s].load (std::memory_order_acquire) != nullptr) out.push_back (s);
+        return out;
+    }
+    // Copies one second (sampleRate() samples) as int16; false if it is not allocated.
+    bool readSecond (int s, int16_t* dst) const
+    {
+        const int r = rate_.load();
+        if (s < 0 || s >= kMaxSeconds || r <= 0) return false;
+        const int16_t* c = chunks_[s].load (std::memory_order_acquire);
+        if (c == nullptr) return false;
+        for (int i = 0; i < r; ++i) dst[i] = c[i];
+        return true;
+    }
+    // Writes from a non-audio thread (imports, loading saved audio): allocates the chunks first.
+    void writeOffline (double t, const float* data, int n)
+    {
+        const int r = rate_.load();
+        if (r <= 0 || n <= 0) return;
+        ensure (t, t + (double) n / (double) r);
+        write (t, data, n);
+    }
+    // Changes whenever audio is written or cleared (lock-free; any thread). Used to know whether the
+    // stored audio changed since it was saved.
+    uint64_t writeCount() const noexcept { return writes_.load (std::memory_order_relaxed); }
 
     // Free retired chunks once no audio-thread reader can still hold them.
     void collect()
@@ -136,6 +187,7 @@ public:
             idx += run;
             i += run;
         }
+        writes_.fetch_add (1, std::memory_order_relaxed);
     }
 
     // Read n samples starting at timeline time t (silence where nothing is stored).
@@ -177,6 +229,7 @@ private:
     std::atomic<int> rate_ { 0 };
     std::atomic<int> missed_ { -1 };
     std::atomic<size_t> bytes_ { 0 };
+    std::atomic<uint64_t> writes_ { 0 };
     std::mutex msg_;
 };
 

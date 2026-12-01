@@ -2,6 +2,7 @@
 #include "../../src/notes/NoteHooks.h"
 #include "../../src/notes/EditHistory.h"
 #include "../../src/notes/NoteTools.h"
+#include "../../src/notes/Aligner.h"
 
 #include <algorithm>
 #include <array>
@@ -2026,6 +2027,65 @@ static void testToolsReportMidi()
     CHECK (pitchBendValue (2.0f, 2) == 16383 && pitchBendValue (-2.0f, 2) == 0 && pitchBendValue (0.0f, 2) == 8192 && pitchBendValue (1.0f, 2) == 12288, "bend scaling");
 }
 
+
+// IMPORT AUDIO auto-align: where a live snippet sits inside the imported audio.
+static void testAligner()
+{
+    std::printf ("aligner\n");
+    using namespace polytune::notes;
+    CHECK (alignDecimation (48000.0) == 12 && alignDecimation (44100.0) == 11 && alignDecimation (96000.0) == 24 && alignDecimation (2000.0) == 1, "decimation factors");
+    {
+        const float x[] = { 1, 3, 5, 7, 9 };
+        const auto d = decimateForAlign (x, 5, 2);
+        CHECK (d.size() == 2 && d[0] == 2.0f && d[1] == 6.0f, "box decimation drops the partial block");
+    }
+    // a "vocal-like" reference: noise-excited resonances with a slowly moving pitch, 20 s at 48 kHz
+    const double sr = 48000.0;
+    std::vector<float> full ((size_t) (20.0 * sr));
+    std::mt19937 rng (7);
+    std::normal_distribution<float> nd (0.0f, 1.0f);
+    double ph = 0.0, lp = 0.0;
+    for (size_t i = 0; i < full.size(); ++i)
+    {
+        const double t = (double) i / sr;
+        const double f = 220.0 * std::pow (2.0, 0.3 * std::sin (2.0 * 3.14159265358979 * 0.37 * t) + 0.1 * std::floor (t * 2.0));
+        ph += 2.0 * 3.14159265358979 * f / sr;
+        lp += 0.05 * (nd (rng) - lp);
+        const double env = 0.5 + 0.5 * std::sin (2.0 * 3.14159265358979 * 1.3 * t);
+        full[i] = (float) (env * (0.4 * std::sin (ph) + 0.2 * std::sin (2.0 * ph)) + 0.3 * lp);
+    }
+    const int k = alignDecimation (sr);
+    const double rate = sr / k;
+    const auto ref = decimateForAlign (full.data(), full.size(), k);
+    // live: 6 s of the file starting at file time 7.3 s (+ a little noise); the import was placed at
+    // 2.0 s but the clip really starts at 2.25 s, so the snippet is heard at 2.25 + 7.3 = 9.55 s
+    std::vector<float> liveFull ((size_t) (6.0 * sr));
+    for (size_t i = 0; i < liveFull.size(); ++i) liveFull[i] = full[(size_t) (7.3 * sr) + i] + 0.02f * nd (rng);
+    const auto live = decimateForAlign (liveFull.data(), liveFull.size(), k);
+    const auto r = alignOffset (ref, live, rate, 2.0, 9.55);
+    CHECK (r.ok && std::fabs (r.delta - 0.25) < 0.0005 && r.quality > 0.9f, "found the offset: delta %.5f (want 0.25), quality %.3f", r.delta, r.quality);
+    // a fractional-sample offset (live 0.1 ms later than a whole decimated sample)
+    std::vector<float> liveFrac ((size_t) (6.0 * sr));
+    const size_t off = (size_t) (7.3 * sr) + 5;   // 5 samples at 48 kHz = 0.104 ms
+    for (size_t i = 0; i < liveFrac.size(); ++i) liveFrac[i] = full[off + i];
+    const auto r2 = alignOffset (ref, decimateForAlign (liveFrac.data(), liveFrac.size(), k), rate, 2.0, 9.55);
+    CHECK (r2.ok && std::fabs (r2.delta - (0.25 - 5.0 / sr)) < 0.0002, "sub-sample accuracy: delta %.6f (want %.6f)", r2.delta, 0.25 - 5.0 / sr);
+    // negative shift: placed too late
+    const auto r3 = alignOffset (ref, live, rate, 2.5, 9.55);
+    CHECK (r3.ok && std::fabs (r3.delta + 0.25) < 0.0005, "negative delta %.5f", r3.delta);
+    // unrelated input does not align
+    std::vector<float> other ((size_t) (6.0 * sr));
+    double ph2 = 0.0;
+    for (size_t i = 0; i < other.size(); ++i) { ph2 += 2.0 * 3.14159265358979 * 311.0 / sr; other[i] = (float) (0.3 * std::sin (ph2) * std::sin (0.7 * (double) i / sr)) + 0.2f * nd (rng); }
+    const auto r4 = alignOffset (ref, decimateForAlign (other.data(), other.size(), k), rate, 2.0, 9.55);
+    CHECK (! r4.ok && r4.quality < 0.5f, "unrelated input rejected (quality %.3f)", r4.quality);
+    // silence and too-short / too-long snippets
+    std::vector<float> silent (live.size(), 0.0f);
+    CHECK (! alignOffset (ref, silent, rate, 0.0, 0.0).ok, "silent snippet rejected");
+    CHECK (! alignOffset (live, ref, rate, 0.0, 0.0).ok, "snippet longer than the reference rejected");
+    CHECK (! alignOffset (ref, std::vector<float> (10, 0.5f), rate, 0.0, 0.0).ok, "too short rejected");
+}
+
 int main (int argc, char** argv)
 {
     std::setvbuf (stdout, nullptr, _IONBF, 0);
@@ -2058,6 +2118,7 @@ int main (int argc, char** argv)
         testAutoCapture();
         testShiftImport();
         testToolsReportMidi();
+        testAligner();
     }
     testConcurrency();
     if (! tsanOnly) testSpeed();

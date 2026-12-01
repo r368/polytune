@@ -6,7 +6,10 @@
 #include "TunerParams.h"
 #include "notes/NoteHooks.h"
 #include "notes/AudioStore.h"
+#include "notes/AudioSidecar.h"
+#include "notes/ImportJob.h"
 #include <mutex>
+#include <thread>
 
 namespace polytune { class MonoTuner; class PolyTuner; }
 
@@ -75,6 +78,77 @@ public:
     bool isPreviewLooping() const noexcept { return previewKind.load (std::memory_order_relaxed) == 1; }
     std::atomic<double> previewPos { -1.0 };
     std::atomic<bool> transportPlaying { false };
+
+    // ==== Note editor backend: AUTO CAPTURE, saved audio, IMPORT AUDIO, offline render / export ====
+    // (implemented in the "Note editor backend" block of PluginProcessor.cpp)
+    // AUTO CAPTURE is noteHooks.autoCapture (on by default, saved with the project).
+    // Saved audio: the captured audio is written to <audioFolder>/<id>.flac (+ .json) when the host
+    // saves the project, and loaded back in the background when the project is opened.
+    juce::File audioFolder;                          // default: AudioSidecar::defaultFolder()
+    juce::String savedAudioId() const;               // id written into the last saved state ("" = none)
+    bool isAudioLoading() const noexcept { return audioLoadBusy.load(); }
+    // Message thread: applies finished imports / loads / alignments. The plugin's timer calls it.
+    void pollNoteEditorJobs();
+    juce::String noteJobStatus() const;              // last import / load / align message for the GUI
+
+    // IMPORT AUDIO: analyse a file offline (background thread) and place it at song time placeAt.
+    // autoAlign: the first time the DAW plays over it, the live input is matched against the file
+    // and the imported notes / audio are moved to where the clip really is.
+    bool startImport (const juce::File& file, double placeAt, bool autoAlign, juce::String& error);
+    bool isImporting() const noexcept { return importJob != nullptr; }
+    float importProgress() const noexcept;
+    void cancelImport();
+    bool hasImport() const noexcept { return importT1 > importT0; }
+    bool isAlignPending() const noexcept { return alignState.load() != 0; }
+    // Moves the last import (notes, edits, waveform, audio) by delta seconds.
+    bool nudgeImport (double deltaSec);
+    double lastImportStart() const noexcept { return importT0; }
+
+    // Offline render of the stored audio over [t0, t1] WITH the edits and the auto-tune (a private
+    // engine with the same settings and note hooks as playback; mix and output gain applied).
+    bool renderOffline (double t0, double t1, juce::AudioBuffer<float>& out, int& rate);
+    bool exportWav (double t0, double t1, const juce::File& file);
+    // Vocal to MIDI (all notes if ids is empty), tempo = the host's tempo.
+    bool exportMidi (const juce::File& file, const std::vector<uint32_t>& ids, bool pitchBend);
+    // One WAV per note, or per phrase (notes joined at gaps < gapSec). Returns the files written.
+    juce::Array<juce::File> exportNotesAudio (const juce::File& folder, const std::vector<uint32_t>& ids, bool phrases, double gapSec = 0.3);
+    juce::File exportFolder;                         // default: Documents/PolyTune Exports
+    std::atomic<double> hostBpm { 120.0 };
+    float snapToScale (float midi) const;            // nearest note of the key / scale
+
+private:
+    // ---- note editor backend state ----
+    void writeCapturedAudio (double blockTime, const float* data, int n) noexcept;   // audio thread
+    void collectAlignInput (double blockTime, const float* data, int n) noexcept;    // audio thread
+    void saveAudioIfChanged();
+    void startAudioLoad (const juce::String& id);
+    void shiftImportedMaterial (double delta);
+    std::unique_ptr<polytune::notes::ImportJob> importJob;
+    bool importAutoAlign = false;
+    double importT0 = 0.0, importT1 = -1.0;
+    std::vector<float> alignRef;                     // ~4 kHz copy of the last import
+    double alignRefRate = 0.0;
+    std::vector<float> alignBuf;                     // live input for auto-align (audio thread fills it)
+    std::atomic<int> alignState { 0 };               // 0 off, 1 collecting, 2 ready to match, 3 matching
+    int alignFill = 0, alignAttempts = 0;
+    double alignStart = 0.0, alignNext = 0.0;
+    std::thread alignThread;
+    std::atomic<bool> alignDone { false };
+    double alignDelta = 0.0; float alignQuality = 0.0f; bool alignOk = false;
+    double alignLo = 0.0, alignHi = 0.0;             // song-time window the live input is taken from
+    double alignLiveT0 = 0.0, alignExpect = 0.0;     // audio thread (while alignState == 1)
+    std::mutex persistMutex;                         // saved-audio bookkeeping (getState may run on any thread)
+    juce::String audioId;                            // file of the audio as last saved / loaded
+    bool audioIdOwned = false, audioIdHandedOut = false;
+    uint64_t audioSavedWrites = 0;
+    bool audioReloadWanted = false;
+    std::thread audioLoadThread;
+    std::atomic<bool> audioLoadBusy { false }, audioLoadDone { false }, audioLoadCancel { false };
+    std::unique_ptr<polytune::notes::AudioSidecar::Loaded> audioLoaded;
+    juce::String audioLoadId;
+    mutable std::mutex statusMutex;
+    juce::String jobStatus;
+    void setJobStatus (const juce::String& s) { std::lock_guard<std::mutex> l (statusMutex); jobStatus = s; }
 
 private:
     void timerCallback() override;

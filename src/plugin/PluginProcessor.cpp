@@ -2,6 +2,7 @@
 #include "PluginEditor.h"
 #include "MonoTuner.h"
 #include "PolyTuner.h"
+#include "notes/NoteTools.h"
 
 namespace
 {
@@ -190,17 +191,22 @@ PolyTuneProcessor::PolyTuneProcessor()
         previewPoly[(size_t) q] = std::make_unique<polytune::PolyTuner>();
         previewPoly[(size_t) q]->setQuality (q);
     }
+    // note editor backend
+    noteHooks.autoCapture.store (true);
+    audioFolder = polytune::notes::AudioSidecar::defaultFolder();
+    exportFolder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("PolyTune Exports");
     startTimerHz (30);
 }
 
 void PolyTuneProcessor::timerCallback()
 {
+    pollNoteEditorJobs();   // note editor backend: imports, saved-audio loading, auto-align
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
     noteHooks.pump();
 
-    // Keep audio chunks allocated ahead of the playhead while capturing.
-    if (noteHooks.captureArmed.load())
+    // Keep audio chunks allocated ahead of the playhead while capturing (CAPTURE or AUTO CAPTURE).
+    if (noteHooks.capturing())
     {
         const double ph = playheadSeconds.load();
         audioStore.ensure (ph - 0.5, ph + 6.0);
@@ -228,7 +234,14 @@ void PolyTuneProcessor::timerCallback()
     }
 }
 
-PolyTuneProcessor::~PolyTuneProcessor() { stopTimer(); }
+PolyTuneProcessor::~PolyTuneProcessor()
+{
+    stopTimer();
+    importJob.reset();                                   // stops the import thread
+    audioLoadCancel.store (true);
+    if (audioLoadThread.joinable()) audioLoadThread.join();
+    if (alignThread.joinable()) alignThread.join();
+}
 
 bool PolyTuneProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -265,7 +278,19 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     previewMono->prepare (sampleRate, currentBlock);
     for (auto& e : previewPoly) e->prepare (sampleRate, currentBlock);
     previewBuf.setSize (1, currentBlock);
+    {   // note editor: a new sample rate drops the stored audio; keep it by saving / reloading the sidecar
+        const int oldRate = audioStore.sampleRate();
+        if (oldRate > 0 && oldRate != (int) std::lround (sampleRate) && ! audioLoadBusy.load())
+        {
+            saveAudioIfChanged();
+            std::lock_guard<std::mutex> pl (persistMutex);
+            audioReloadWanted = audioId.isNotEmpty();
+        }
+    }
     audioStore.setSampleRate (sampleRate);
+    alignBuf.assign ((size_t) (6.0 * sampleRate), 0.0f);   // auto-align: 6 s of live input
+    alignFill = 0;
+    if (alignState.load() == 2) alignState.store (1);   // the collected input is gone: collect again
     previewKind.store (0);
     previewPos.store (-1.0);
 
@@ -410,6 +435,9 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
             else playing = false;
         }
     transportPlaying.store (playing, std::memory_order_relaxed);
+    if (auto* ph = getPlayHead())   // note editor: tempo for MIDI export
+        if (auto pos = ph->getPosition())
+            if (auto bpm = pos->getBpm()) if (*bpm > 1.0) hostBpm.store (*bpm, std::memory_order_relaxed);
     // The DAW's position, also while stopped (so the editor's playhead can snap to where the
     // DAW's cursor was put).
     if (timeKnown) playheadSeconds.store (blockTime, std::memory_order_relaxed);
@@ -417,8 +445,8 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     if (playing)
     {
         noteHooks.onInputAudio (blockTime, buffer.getReadPointer (0), numSamples, currentRate); // waveform for the note editor
-        if (noteHooks.captureArmed.load (std::memory_order_relaxed))
-            audioStore.write (blockTime, buffer.getReadPointer (0), numSamples);                // audio for in-plugin playback
+        writeCapturedAudio (blockTime, buffer.getReadPointer (0), numSamples);                 // audio for in-plugin playback
+        collectAlignInput (blockTime, buffer.getReadPointer (0), numSamples);                  // IMPORT AUDIO auto-align
     }
     else if (wasPlaying)
         noteHooks.onInputAudio (blockTime, nullptr, 0, currentRate);                           // flush the last partial bin
@@ -580,6 +608,14 @@ void PolyTuneProcessor::getStateInformation (juce::MemoryBlock& destData)
     }
     juce::MemoryBlock mb (blob.data(), blob.size());
     state.setProperty ("noteSession", mb.toBase64Encoding(), nullptr);
+    // note editor: AUTO CAPTURE and the saved audio (written now if it changed)
+    state.setProperty ("autoCapture", noteHooks.autoCapture.load(), nullptr);
+    saveAudioIfChanged();
+    {
+        std::lock_guard<std::mutex> pl (persistMutex);
+        state.setProperty ("audioId", audioId, nullptr);
+        audioIdHandedOut = true;
+    }
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -592,6 +628,12 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
             auto state = juce::ValueTree::fromXml (*xml);
             const auto encoded = state.getProperty ("noteSession").toString();
             state.removeProperty ("noteSession", nullptr);
+            // note editor: AUTO CAPTURE and the saved audio (loaded in the background)
+            noteHooks.autoCapture.store ((bool) state.getProperty ("autoCapture", true));
+            const juce::String savedId = state.getProperty ("audioId").toString();
+            state.removeProperty ("autoCapture", nullptr);
+            state.removeProperty ("audioId", nullptr);
+            if (savedId.isNotEmpty()) startAudioLoad (savedId);
             apvts.replaceState (state);
 
             juce::MemoryBlock mb;
@@ -601,6 +643,449 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
                 noteHooks.session().deserialize (std::string ((const char*) mb.getData(), mb.getSize()));
             }
         }
+}
+
+// =====================================================================================
+//  Note editor backend: AUTO CAPTURE audio, saved audio (FLAC sidecar), IMPORT AUDIO with
+//  auto-align, offline render and exports.
+// =====================================================================================
+void PolyTuneProcessor::writeCapturedAudio (double blockTime, const float* data, int n) noexcept
+{
+    if (! noteHooks.capturing() || data == nullptr || n <= 0) return;
+    if (noteHooks.captureArmed.load (std::memory_order_relaxed)) { audioStore.write (blockTime, data, n); return; }
+    // AUTO CAPTURE: only time that is not covered yet, and never pure digital silence
+    float peak = 0.0f;
+    for (int i = 0; i < n; ++i) { const float a = std::abs (data[i]); if (a > peak) peak = a; }
+    if (peak < 1.0e-5f) return;
+    const int cell = (int) (0.01 * currentRate) > 0 ? (int) (0.01 * currentRate) : 1;
+    int i = 0;
+    while (i < n)
+    {
+        const bool blocked = noteHooks.audioBlockedAt (blockTime + (double) i / currentRate);
+        int j = i + cell < n ? i + cell : n;
+        while (j < n && noteHooks.audioBlockedAt (blockTime + (double) j / currentRate) == blocked)
+            j = j + cell < n ? j + cell : n;
+        if (! blocked) audioStore.write (blockTime + (double) i / currentRate, data + i, j - i);
+        i = j;
+    }
+}
+
+void PolyTuneProcessor::collectAlignInput (double blockTime, const float* data, int n) noexcept
+{
+    if (alignState.load (std::memory_order_acquire) != 1 || data == nullptr || n <= 0) return;
+    const int cap = (int) alignBuf.size();
+    if (cap <= 0) return;
+    if (blockTime < alignLo || blockTime > alignHi) { alignFill = 0; return; }
+    if (alignFill > 0 && std::abs (blockTime - alignExpect) > 0.002) alignFill = 0;   // the DAW jumped: start over
+    if (alignFill == 0)
+    {
+        float peak = 0.0f;
+        for (int i = 0; i < n; ++i) { const float a = std::abs (data[i]); if (a > peak) peak = a; }
+        if (peak < 1.0e-3f) return;   // start the snippet on signal
+        alignLiveT0 = blockTime;
+    }
+    const int m = n < cap - alignFill ? n : cap - alignFill;
+    for (int i = 0; i < m; ++i) alignBuf[(size_t) (alignFill + i)] = data[i];
+    alignFill += m;
+    alignExpect = blockTime + (double) n / currentRate;
+    if (alignFill >= cap) alignState.store (2, std::memory_order_release);
+}
+
+juce::String PolyTuneProcessor::savedAudioId() const
+{
+    std::lock_guard<std::mutex> pl (const_cast<std::mutex&> (persistMutex));
+    return audioId;
+}
+
+juce::String PolyTuneProcessor::noteJobStatus() const
+{
+    std::lock_guard<std::mutex> l (statusMutex);
+    return jobStatus;
+}
+
+void PolyTuneProcessor::saveAudioIfChanged()
+{
+    if (audioLoadBusy.load()) return;   // the saved audio is still being loaded: keep its id
+    const uint64_t w = audioStore.writeCount();
+    std::lock_guard<std::mutex> pl (persistMutex);
+    if (w == audioSavedWrites) return;
+    juce::String newId;
+    if (! audioStore.writtenSeconds().empty())
+    {
+        newId = juce::Uuid().toString();
+        if (! polytune::notes::AudioSidecar::save (audioStore, audioFolder, newId))
+        {
+            setJobStatus ("Could not save the captured audio to " + audioFolder.getFullPathName());
+            return;
+        }
+    }
+    // the previous file goes only if nobody else can know about it (never handed to the host)
+    if (audioIdOwned && ! audioIdHandedOut && audioId.isNotEmpty() && audioId != newId)
+        polytune::notes::AudioSidecar::remove (audioFolder, audioId);
+    audioId = newId;
+    audioIdOwned = newId.isNotEmpty();
+    audioIdHandedOut = false;
+    audioSavedWrites = w;
+}
+
+void PolyTuneProcessor::startAudioLoad (const juce::String& id)
+{
+    audioLoadCancel.store (true);
+    if (audioLoadThread.joinable()) audioLoadThread.join();
+    audioLoadCancel.store (false);
+    audioLoadDone.store (false);
+    audioLoaded.reset();
+    {
+        std::lock_guard<std::mutex> pl (persistMutex);
+        audioId = id;                 // a save before the load finishes keeps referring to this file
+        audioIdOwned = false;
+        audioIdHandedOut = true;
+        audioReloadWanted = false;
+        audioLoadId = id;
+    }
+    audioLoadBusy.store (true);
+    const juce::File folder = audioFolder;
+    audioLoadThread = std::thread ([this, folder, id]
+    {
+        auto l = std::make_unique<polytune::notes::AudioSidecar::Loaded>();
+        if (polytune::notes::AudioSidecar::load (folder, id, *l, &audioLoadCancel)) audioLoaded = std::move (l);
+        audioLoadDone.store (true, std::memory_order_release);
+    });
+}
+
+bool PolyTuneProcessor::startImport (const juce::File& file, double placeAt, bool autoAlign, juce::String& error)
+{
+    if (importJob != nullptr) { error = "An import is already running"; return false; }
+    if (! file.existsAsFile()) { error = "File not found"; return false; }
+    if (! (placeAt >= 0.0)) placeAt = 0.0;
+    polytune::notes::ImportJob::Settings st;
+    st.file = file;
+    st.placeAt = placeAt;
+    st.mode = (int) getF (apvts, "mode");
+    st.quality = (int) getF (apvts, "quality");
+    buildParams (st.params);
+    st.params.hooks = nullptr;
+    st.storeRate = audioStore.sampleRate();
+    importAutoAlign = autoAlign;
+    importJob = std::make_unique<polytune::notes::ImportJob> (std::move (st));
+    importJob->startThread();
+    setJobStatus ("Analysing " + file.getFileName() + " ...");
+    return true;
+}
+
+float PolyTuneProcessor::importProgress() const noexcept
+{
+    return importJob != nullptr ? importJob->progress() : 0.0f;
+}
+
+void PolyTuneProcessor::cancelImport()
+{
+    if (importJob == nullptr) return;
+    importJob.reset();
+    setJobStatus ("Import cancelled");
+}
+
+void PolyTuneProcessor::shiftImportedMaterial (double delta)
+{
+    if (importT0 + delta < 0.0) delta = -importT0;
+    if (delta == 0.0 || ! hasImport()) return;
+    const double t0 = importT0, t1 = importT1;
+    {
+        std::lock_guard<std::mutex> lock (sessionMutex);
+        auto& s = noteHooks.session();
+        s.shiftRange (t0, t1, delta);
+        if (s.needsPublish()) s.publish();
+        noteHooks.syncCoverage();
+    }
+    const int r = audioStore.sampleRate();
+    if (r > 0)
+    {
+        std::vector<float> a ((size_t) std::llround ((t1 - t0) * r));
+        audioStore.read (t0, a.data(), (int) a.size());
+        audioStore.clearRange (t0, t1);
+        audioStore.writeOffline (t0 + delta, a.data(), (int) a.size());
+    }
+    importT0 += delta;
+    importT1 += delta;
+}
+
+bool PolyTuneProcessor::nudgeImport (double deltaSec)
+{
+    if (! hasImport() || ! std::isfinite (deltaSec)) return false;
+    shiftImportedMaterial (deltaSec);
+    setJobStatus ("Import moved to " + juce::String (importT0, 3) + " s");
+    return true;
+}
+
+void PolyTuneProcessor::pollNoteEditorJobs()
+{
+    // ---- finished import -------------------------------------------------------------------
+    if (importJob != nullptr && importJob->isDone())
+    {
+        std::unique_ptr<polytune::notes::ImportJob> job (std::move (importJob));
+        job->stopThread (2000);
+        auto& r = job->result();
+        if (! r.ok) setJobStatus ("Import failed: " + r.error);
+        else
+        {
+            size_t notesBefore = 0, notesAfter = 0;
+            {
+                std::lock_guard<std::mutex> lock (sessionMutex);
+                auto& s = noteHooks.session();
+                notesBefore = s.notes().size();
+                s.importMaterial (r.t0, r.t1, r.frames, r.bins);
+                if (s.needsPublish()) s.publish();
+                noteHooks.syncCoverage();
+                notesAfter = s.notes().size();
+            }
+            juce::ignoreUnused (notesBefore);
+            if (audioStore.sampleRate() <= 0) audioStore.setSampleRate ((double) r.audioRate);
+            const int sr = audioStore.sampleRate();
+            std::vector<float> res;
+            const std::vector<float>* audio = &r.audio;
+            if (sr != r.audioRate && r.audioRate > 0)
+            {
+                res = polytune::notes::ImportJob::resample (r.audio, (double) r.audioRate, (double) sr);
+                audio = &res;
+            }
+            audioStore.clearRange (r.t0, r.t1);
+            audioStore.writeOffline (r.t0, audio->data(), (int) audio->size());
+            importT0 = r.t0;
+            importT1 = r.t1;
+            if (alignState.load() != 3)
+            {
+                alignRef = std::move (r.alignRef);
+                alignRefRate = r.alignRate;
+                alignAttempts = 0;
+                alignFill = 0;
+                alignLo = importT0 - 30.0;
+                alignHi = importT1 + 30.0;
+                alignState.store (importAutoAlign && alignRef.size() > 256 ? 1 : 0, std::memory_order_release);
+            }
+            setJobStatus ("Imported " + job->settings().file.getFileName() + " at " + juce::String (r.t0, 3) + " s ("
+                          + juce::String ((int) notesAfter) + " notes)"
+                          + (alignState.load() == 1 ? " - play it in the DAW to auto-align" : ""));
+        }
+    }
+
+    // ---- saved audio loaded in the background ------------------------------------------------
+    if (audioLoadBusy.load() && audioLoadDone.load (std::memory_order_acquire) && audioStore.sampleRate() > 0)
+    {
+        if (audioLoadThread.joinable()) audioLoadThread.join();
+        if (audioLoaded != nullptr)
+        {
+            polytune::notes::AudioSidecar::apply (audioStore, *audioLoaded);
+            setJobStatus ("Saved audio loaded");
+        }
+        else setJobStatus ("The saved audio of this project was not found (" + audioLoadId + ")");
+        audioLoaded.reset();
+        {
+            std::lock_guard<std::mutex> pl (persistMutex);
+            audioSavedWrites = audioStore.writeCount();
+        }
+        audioLoadBusy.store (false);
+    }
+    else if (! audioLoadBusy.load())
+    {
+        juce::String reloadId;
+        {
+            std::lock_guard<std::mutex> pl (persistMutex);
+            if (audioReloadWanted) { reloadId = audioId; audioReloadWanted = false; }
+        }
+        if (reloadId.isNotEmpty() && audioStore.sampleRate() > 0) startAudioLoad (reloadId);
+    }
+
+    // ---- auto-align: match the collected live input against the imported file -----------------
+    if (alignState.load (std::memory_order_acquire) == 2 && ! alignThread.joinable())
+    {
+        const int k = polytune::notes::alignDecimation (currentRate);
+        std::vector<float> live = polytune::notes::decimateForAlign (alignBuf.data(), (size_t) alignFill, k);
+        const double liveRate = currentRate / k;
+        if (std::abs (liveRate - alignRefRate) > 1.0e-6 * alignRefRate)
+            live = polytune::notes::ImportJob::resample (live, liveRate, alignRefRate);
+        if (live.size() > alignRef.size() * 8 / 10) live.resize (alignRef.size() * 8 / 10);
+        const double liveT0 = alignLiveT0, refT0 = importT0, rate = alignRefRate;
+        std::vector<float> ref = alignRef;
+        alignDone.store (false);
+        alignState.store (3);
+        alignThread = std::thread ([this, ref = std::move (ref), live = std::move (live), rate, refT0, liveT0]
+        {
+            const auto res = polytune::notes::alignOffset (ref, live, rate, refT0, liveT0);
+            alignOk = res.ok; alignDelta = res.delta; alignQuality = res.quality;
+            alignDone.store (true, std::memory_order_release);
+        });
+    }
+    if (alignThread.joinable() && alignDone.load (std::memory_order_acquire))
+    {
+        alignThread.join();
+        if (alignOk)
+        {
+            if (std::abs (alignDelta) > 0.0005) shiftImportedMaterial (alignDelta);
+            alignState.store (0);
+            setJobStatus ("Auto-aligned: moved " + juce::String (alignDelta * 1000.0, 1) + " ms (match "
+                          + juce::String (juce::roundToInt (alignQuality * 100.0f)) + "%)");
+        }
+        else if (++alignAttempts < 5)
+        {
+            alignFill = 0;
+            alignState.store (1, std::memory_order_release);
+        }
+        else
+        {
+            alignState.store (0);
+            setJobStatus ("Auto-align: the input did not match the imported file (use the offset to place it)");
+        }
+    }
+}
+
+float PolyTuneProcessor::snapToScale (float midi) const
+{
+    if (! std::isfinite (midi)) return midi;
+    const auto mask = currentMask();
+    const float base = std::round (midi);
+    float best = base, bestD = 1.0e9f;
+    for (int d = -6; d <= 6; ++d)
+    {
+        const float c = base + (float) d;
+        const int pc = (((int) c % 12) + 12) % 12;
+        if (! mask[(size_t) pc]) continue;
+        const float dist = std::abs (c - midi);
+        if (dist < bestD) { bestD = dist; best = c; }
+    }
+    return best;
+}
+
+bool PolyTuneProcessor::renderOffline (double t0, double t1, juce::AudioBuffer<float>& out, int& rate)
+{
+    rate = audioStore.sampleRate();
+    if (rate <= 0 || ! (t1 > t0) || t0 < 0.0 || t1 - t0 > 30.0 * 60.0) return false;
+    const int mode = (int) getF (apvts, "mode");
+    std::unique_ptr<polytune::TunerEngine> eng;
+    if (mode == 0) eng = std::make_unique<polytune::MonoTuner>();
+    else { auto pt = std::make_unique<polytune::PolyTuner>(); pt->setQuality ((int) getF (apvts, "quality")); eng = std::move (pt); }
+    const int block = 512;
+    eng->prepare ((double) rate, block);
+    polytune::TunerParams p;
+    buildParams (p);
+    p.useMidiTargets = false;   // no MIDI while rendering offline
+    p.hooks = &noteHooks.overrideOnly();
+    const int lat = eng->latencySamples();
+    const int64_t s0 = (int64_t) std::llround (t0 * rate), s1 = (int64_t) std::llround (t1 * rate);
+    const int64_t pre = (int64_t) (rate / 2);
+    const int len = (int) (s1 - s0);
+    out.setSize (1, len);
+    out.clear();
+    float* o = out.getWritePointer (0);
+    const float w = getF (apvts, "mix") * 0.01f;
+    const float g = juce::Decibels::decibelsToGain (getF (apvts, "output"));
+    std::vector<float> buf ((size_t) block), dry ((size_t) block);
+    for (int64_t idx = s0 - pre; idx < s1 + lat; idx += block)
+    {
+        const double t = (double) idx / rate;
+        audioStore.read (t, buf.data(), block);
+        p.blockStartTime = t;
+        eng->process (buf.data(), block, p);
+        for (int i = 0; i < block; ++i)
+        {
+            const int64_t outIdx = idx + i - lat;   // output sample i is the input from `lat` samples earlier
+            if (outIdx < s0 || outIdx >= s1) continue;
+            o[outIdx - s0] = buf[(size_t) i];
+        }
+    }
+    if (w < 0.999f)
+    {
+        std::vector<float> d ((size_t) len);
+        audioStore.read (t0, d.data(), len);
+        for (int i = 0; i < len; ++i) o[i] = w * o[i] + (1.0f - w) * d[(size_t) i];
+    }
+    const int fade = juce::jmin (len / 2, (int) (0.005 * rate));
+    for (int i = 0; i < len; ++i)
+    {
+        float f = g;
+        if (i < fade) f *= (float) i / (float) fade;
+        if (len - 1 - i < fade) f *= (float) (len - 1 - i) / (float) fade;
+        o[i] *= f;
+    }
+    return true;
+}
+
+static bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>& b, int rate)
+{
+    file.getParentDirectory().createDirectory();
+    const juce::File tmp = file.getSiblingFile (file.getFileName() + ".part");
+    tmp.deleteFile();
+    {
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os (tmp.createOutputStream().release());
+        if (os == nullptr) return false;
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), (double) rate, (unsigned int) b.getNumChannels(), 24, {}, 0));
+        if (w == nullptr) return false;
+        os.release();
+        if (! w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples())) { w.reset(); tmp.deleteFile(); return false; }
+    }
+    file.deleteFile();
+    return tmp.moveFileTo (file);
+}
+
+bool PolyTuneProcessor::exportWav (double t0, double t1, const juce::File& file)
+{
+    juce::AudioBuffer<float> b;
+    int rate = 0;
+    if (! renderOffline (t0, t1, b, rate)) return false;
+    return writeWavFile (file, b, rate);
+}
+
+bool PolyTuneProcessor::exportMidi (const juce::File& file, const std::vector<uint32_t>& ids, bool pitchBend)
+{
+    polytune::notes::MidiExportOptions opt;
+    opt.bpm = hostBpm.load();
+    opt.pitchBend = pitchBend;
+    std::vector<polytune::notes::MidiNote> notes;
+    {
+        std::lock_guard<std::mutex> lock (sessionMutex);
+        notes = polytune::notes::midiNotesFromSession (noteHooks.session(), ids, [this] (float m) { return snapToScale (m); }, opt);
+    }
+    if (notes.empty()) return false;
+    const std::string bytes = polytune::notes::writeMidiFile (notes, opt);
+    file.getParentDirectory().createDirectory();
+    return file.replaceWithData (bytes.data(), bytes.size());
+}
+
+juce::Array<juce::File> PolyTuneProcessor::exportNotesAudio (const juce::File& folder, const std::vector<uint32_t>& ids, bool phrases, double gapSec)
+{
+    struct Piece { double a, b; juce::String name; };
+    std::vector<Piece> pieces;
+    {
+        std::lock_guard<std::mutex> lock (sessionMutex);
+        const auto& s = noteHooks.session();
+        static const char* names[] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
+        if (phrases)
+        {
+            int k = 0;
+            for (const auto& ph : polytune::notes::groupPhrases (s, ids, gapSec))
+                pieces.push_back ({ ph.start, ph.end, "phrase " + juce::String (++k).paddedLeft ('0', 3) });
+        }
+        else
+        {
+            int k = 0;
+            for (const auto& ph : polytune::notes::groupPhrases (s, ids, -1.0e9))
+                for (uint32_t id : ph.ids)
+                    if (const auto* n = s.findNote (id))
+                    {
+                        const int m = (int) std::lround (polytune::notes::soundingCentre (*n));
+                        const juce::String nm = juce::String (names[((m % 12) + 12) % 12]) + juce::String (m / 12 - 1);
+                        pieces.push_back ({ n->start, n->end, "note " + juce::String (++k).paddedLeft ('0', 3) + " " + nm });
+                    }
+        }
+    }
+    juce::Array<juce::File> files;
+    const juce::String stamp = juce::Time::getCurrentTime().formatted ("%Y%m%d-%H%M%S");
+    for (const auto& pc : pieces)
+    {
+        const juce::File f = folder.getChildFile ("PolyTune " + stamp + " " + pc.name + ".wav");
+        if (exportWav (juce::jmax (0.0, pc.a - 0.02), pc.b + 0.05, f)) files.add (f);
+    }
+    return files;
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
