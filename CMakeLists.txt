@@ -48,6 +48,7 @@ target_sources(PolyTune PRIVATE
     src/notes/NoteSession.cpp
     src/plugin/NoteEditor.cpp
     src/plugin/PluginProcessor.cpp
+    src/plugin/TimelineFeatures.cpp
     src/plugin/PluginEditor.cpp)
 
 target_include_directories(PolyTune PRIVATE src src/dsp)
@@ -83,4 +84,11 @@ if(POLYTUNE_HOST_TEST)
     target_include_directories(PolyTuneLiveHostTest PRIVATE src src/dsp src/plugin)
     target_compile_definitions(PolyTuneLiveHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(PolyTuneLiveHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # Note editor timeline features (timing edits, takes, tracking, HQ render, clip follow, beat lock)
+    juce_add_console_app(PolyTuneTimelineHostTest PRODUCT_NAME "PolyTuneTimelineHostTest")
+    target_sources(PolyTuneTimelineHostTest PRIVATE tests/host/timeline_host_test.cpp)
+    target_include_directories(PolyTuneTimelineHostTest PRIVATE src src/dsp src/plugin)
+    target_compile_definitions(PolyTuneTimelineHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(PolyTuneTimelineHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
 endif()

@@ -60,20 +60,23 @@ public:
     static constexpr int kMaxHarm   = 20;   // partials used for pitch scoring
     static constexpr int kOverlap   = 8;
 
-    // quality 0 = lower latency (N = 2048 at 44.1/48 kHz), 1 = high quality (N = 4096).
+    // quality 0 = lower latency (N = 2048 at 44.1/48 kHz), 1 = high quality (N = 4096),
+    // 2 = offline HQ render (N = 8192: twice the frequency resolution; not for real time).
     explicit PolyTuner (int quality = 1) { setQuality (quality); }
 
     // Takes effect at the next prepare().
-    void setQuality (int q) noexcept { quality_ = q <= 0 ? 0 : 1; }
+    void setQuality (int q) noexcept { quality_ = q <= 0 ? 0 : (q >= 2 ? 2 : 1); }
     int  getQuality() const noexcept { return quality_; }
 
     // FFT size used for a given sample rate / quality: frequency resolution ~10.8..11.7 Hz
-    // for quality 1 (4096 @ 44.1/48k, 8192 @ 88.2/96k, 16384 @ 176.4/192k), half that size for 0.
+    // for quality 1 (4096 @ 44.1/48k, 8192 @ 88.2/96k, 16384 @ 176.4/192k), half that size for 0,
+    // twice that size for 2 (HQ render).
     static int fftSizeFor (double sampleRate, int quality) noexcept
     {
         int n = 256;
         while ((double) n < sampleRate / 12.0) n <<= 1;
         if (quality <= 0) n >>= 1;
+        if (quality >= 2) n <<= 1;
         return std::max (n, 256);
     }
     static int latencyFor (double sampleRate, int quality) noexcept { return fftSizeFor (sampleRate, quality) - 1; }

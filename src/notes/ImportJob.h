@@ -36,6 +36,9 @@ public:
         int quality = 1;               // poly quality
         polytune::TunerParams params;  // detection settings (range, tracking, voices, A4)
         int storeRate = 0;             // AudioStore rate (0 = unknown yet: keep the file rate)
+        // In-memory source instead of a file (D9: a recorded take is analysed like an import).
+        std::vector<float> memory;     // mono
+        double memoryRate = 0.0;
     };
 
     struct Result
@@ -65,20 +68,24 @@ public:
     void run() override
     {
         Result& r = result_;
+        const bool fromMemory = ! settings_.memory.empty() && settings_.memoryRate > 0.0;
         juce::AudioFormatManager fm;
         fm.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (settings_.file));
-        if (reader == nullptr) { finish ("Can't read this file (unsupported format?)"); return; }
-        const double fileRate = reader->sampleRate;
-        const juce::int64 len = reader->lengthInSamples;
+        std::unique_ptr<juce::AudioFormatReader> reader (fromMemory ? nullptr : fm.createReaderFor (settings_.file));
+        if (reader == nullptr && ! fromMemory) { finish ("Can't read this file (unsupported format?)"); return; }
+        const double fileRate = fromMemory ? settings_.memoryRate : reader->sampleRate;
+        const juce::int64 len = fromMemory ? (juce::int64) settings_.memory.size() : reader->lengthInSamples;
         if (! (fileRate >= 8000.0 && fileRate <= 768000.0) || len <= 0) { finish ("The file has no audio"); return; }
         if ((double) len / fileRate > kMaxSeconds) { finish ("The file is longer than 30 minutes"); return; }
         if (settings_.placeAt < 0.0 || settings_.placeAt + (double) len / fileRate >= (double) AudioStore::kMaxSeconds)
         { finish ("The file does not fit on the timeline at this position"); return; }
 
         // ---- decode to mono -------------------------------------------------------------
-        std::vector<float> mono ((size_t) len, 0.0f);
+        std::vector<float> mono;
+        if (fromMemory) mono = std::move (settings_.memory);
+        else
         {
+            mono.assign ((size_t) len, 0.0f);
             const int nch = (int) juce::jmax (1u, reader->numChannels);
             juce::AudioBuffer<float> buf (nch, 65536);
             for (juce::int64 pos = 0; pos < len; pos += 65536)

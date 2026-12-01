@@ -8,7 +8,11 @@
 #include "notes/AudioStore.h"
 #include "notes/AudioSidecar.h"
 #include "notes/ImportJob.h"
+#include "notes/StorePlayback.h"   // timeline features
+#include "notes/Takes.h"           // timeline features
+#include "notes/BeatLock.h"        // timeline features
 #include "live/KeyDetector.h"
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -143,6 +147,49 @@ public:
     std::atomic<double> hostBpm { 120.0 };
     float snapToScale (float midi) const;            // nearest note of the key / scale
 
+    // ==== Timeline features: D1 timing edits, D9 takes / comping, A5 tracking, A6 HQ render, =========
+    // ==== B4 edits follow a moved clip, B5 lock to beats (implemented in src/plugin/TimelineFeatures.cpp)
+    // D1 / D9: sections played from the stored audio instead of the live input (time-stretched for
+    // timing edits, the chosen take for locked comp sections). Empty = the live input passes as before.
+    polytune::notes::StorePlayback storePlayback;
+    // Rebuilds the playback plan when timing edits, takes or the stored audio changed (message
+    // thread; the timer calls it, throttled). force = now.
+    void updateStorePlayback (bool force = false);
+    int storePlanRegions() const;                    // for the GUI / tests
+    // A5 TRACKING: parameter "tracking" (Off / Tuned / Dry) and "trackWhen" (Always / While DAW Records).
+    // While active: no note edits, no from-store playback, low latency (Tuned) or none (Dry).
+    bool trackingActive() const noexcept { return trackingNow.load (std::memory_order_relaxed) != 0; }
+    // A6 RENDER HQ: offline renders and exports with the phase-vocoder engine at an 8192-sample window.
+    std::atomic<bool> hqExport { false };
+    bool renderOfflineHQ (double t0, double t1, juce::AudioBuffer<float>& out, int& rate) { return renderOfflineImpl (t0, t1, out, rate, true); }
+    // B4 FOLLOW CLIP MOVES: when the DAW plays covered material whose stored audio does not match the
+    // input but matches it at another offset (within kFollowSearchSec), the material moves there.
+    std::atomic<bool> followClips { true };
+    static constexpr double kFollowSearchSec = 30.0;
+    // Undo / redo of material moves (clip follow, take choices): the editor's UNDO uses these once
+    // its own note history is empty.
+    bool canUndoMaterial();
+    bool canRedoMaterial();
+    bool undoMaterial();
+    bool redoMaterial();
+    juce::String materialUndoName();
+    // Moves all material (notes, edits, audio, takes) whose start lies in [t0, t1] by delta seconds.
+    void shiftMaterial (double t0, double t1, double delta, bool undoable, const juce::String& what);
+    // B5 LOCK TO BEATS
+    void setBeatLock (bool on);
+    bool beatLock() const noexcept { return beatLockOn.load(); }
+    juce::String beatMapString();                    // the locked tempo map (tests / state)
+    // D9 TAKES. NEW TAKES mode: the CAPTURE button records a new take each pass instead of replacing.
+    std::atomic<bool> newTakeMode { false };
+    std::atomic<bool> takeArmed { false };           // CAPTURE pressed in NEW TAKES mode
+    polytune::notes::TakeBank takeBank;              // guarded by sessionMutex
+    // Choose take `takeId` for [t0, t1] (clamped to the take): its audio and notes go into the comp and
+    // the section plays from the stored audio. One undo step.
+    bool useTake (uint32_t takeId, double t0, double t1);
+    bool isTakeBusy() const noexcept;                // a recorded take is still being analysed
+    void pollTimelineFeatures();                     // message thread (the timer calls it)
+    // ==== end of timeline features (public) =============================================================
+
 private:
     // ---- note editor backend state ----
     void writeCapturedAudio (double blockTime, const float* data, int n) noexcept;   // audio thread
@@ -176,6 +223,71 @@ private:
     mutable std::mutex statusMutex;
     juce::String jobStatus;
     void setJobStatus (const juce::String& s) { std::lock_guard<std::mutex> l (statusMutex); jobStatus = s; }
+
+    // ==== Timeline features (private; see TimelineFeatures.cpp) ==========================================
+    bool renderOfflineImpl (double t0, double t1, juce::AudioBuffer<float>& out, int& rate, bool hq);
+    void timelineInit();                             // constructor
+    void timelinePrepare();                          // prepareToPlay
+    void timelineShutdown();                         // destructor
+    std::atomic<bool> planForce { true };
+    bool autoCaptureSuspended = false;               // AUTO CAPTURE is off while a take is armed
+    void keepUncoveredAsTakes (double a, double b);  // sessionMutex held
+    // audio thread, called from processBlock
+    void timelineBlockStart() noexcept;              // tracking state, beat observations (before updateLatency)
+    void timelineInput (juce::AudioBuffer<float>& buffer, int numCh, int numSamples, bool playing, double blockTime) noexcept;
+    std::atomic<int> trackingNow { 0 };              // 0 off, 1 tuned (low latency), 2 dry (no processing)
+    int activeTrack = 0;                             // tracking state the engines / latency are set up for
+    struct CaptureOnlyHooks : polytune::PitchHooks   // tracking: capture the new performance, apply no edits
+    {
+        polytune::notes::NoteHooks* owner = nullptr;
+        void onDetected (double t, const float* m, const float* a, int n) override { owner->onDetected (t, m, a, n); }
+    } trackCaptureHooks;
+    polytune::PitchHooks trackNoHooks;               // tracking, channels > 0
+    // from-store playback plan bookkeeping (message thread)
+    uint64_t planTimingRev = ~uint64_t (0), planTakesRev = ~uint64_t (0), planWrites = ~uint64_t (0);
+    double planBuiltAt = 0.0;
+    // B4: live input snippets compared with the stored audio
+    std::vector<float> followBuf;                    // audio thread fills it while followState == 1
+    int followFill = 0, followCooldown = 0;          // followCooldown: samples to play before collecting again (state 4)
+    double followT0 = 0.0, followExpect = 0.0;
+    std::atomic<int> followState { 1 };              // 1 collecting, 2 ready, 3 searching, 4 cooling down
+    std::thread followThread;
+    std::atomic<bool> followDone { false };
+    polytune::notes::AlignResult followRes;
+    double followSnipT0 = 0.0, followSnipLen = 0.0;
+    void followCooldownFor (double seconds);
+    void pollFollowClips();
+    // material undo (clip moves, take choices)
+    struct MaterialStep { juce::String name; std::function<void()> undo, redo; uint64_t rev = 0; };
+    std::vector<MaterialStep> matUndo, matRedo;
+    void pushMaterialStep (const juce::String& name, std::function<void()> undo, std::function<void()> redo);
+    // B5
+    std::atomic<bool> beatLockOn { false };
+    polytune::notes::SpscRing<polytune::notes::BeatObs> beatRing { 4096 };
+    polytune::notes::TempoLearner lockLearner;       // sec -> ppq the material is placed with (sessionMutex)
+    polytune::notes::TempoLearner passLearner;       // what the DAW reports now (message thread)
+    double beatSeenLo = 0.0, beatSeenHi = -1.0;      // seconds observed under the lock (sessionMutex)
+    int beatMismatchRun = 0;
+    int beatQuietTicks = 0;                          // B4 waits while a tempo change is being handled
+    void pollBeatLock();
+    void applyTimeWarp (const polytune::notes::PiecewiseMap& w);
+    // D9: take recording into two alternating buffers (audio thread writes, message thread collects)
+    std::array<std::unique_ptr<polytune::notes::AudioStore>, 2> takeRec;
+    std::array<std::atomic<int>, 2> takeRecState;    // 0 free, 1 recording, 2 finished
+    std::array<std::atomic<double>, 2> takeRecLo, takeRecHi;
+    std::atomic<int> takeRecIdx { 0 };
+    double takeRecExpect = 0.0;
+    struct PendingTake { double t0 = 0.0; std::vector<float> audio; };
+    std::deque<PendingTake> pendingTakes;
+    std::unique_ptr<polytune::notes::ImportJob> takeJob;
+    void pollTakes();
+    bool applyTakeSection (uint32_t takeId, double a, double b, bool locked);   // sessionMutex held, no undo
+    uint64_t audioSavedTakesRev = 0;
+    std::vector<polytune::notes::AudioSidecar::TakeAudio> takeAudioForSave();
+    void applyLoadedTakes (const polytune::notes::AudioSidecar::Loaded& l);
+    void saveTimelineState (juce::ValueTree& state);
+    void loadTimelineState (juce::ValueTree& state);
+    // ==== end of timeline features (private) =============================================================
 
 private:
     void timerCallback() override;

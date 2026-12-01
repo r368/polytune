@@ -206,6 +206,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     p.push_back (std::make_unique<AudioParameterFloat> (pid ("leadLevel"), "Lead Level",
                     NormalisableRange<float> (-60.0f, 6.0f, 0.1f, 2.0f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
 
+    // ==== Timeline features: A5 TRACKING (appended, so existing automation indices stay) ====
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("tracking"), "Tracking",
+                    StringArray { "Off", "Tuned (Low Latency)", "Dry" }, 0));
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("trackWhen"), "Tracking When",
+                    StringArray { "Always", "While DAW Records" }, 0));
+    // ==== end of timeline features ====
+
     return { p.begin(), p.end() };
 }
 
@@ -248,12 +255,14 @@ PolyTuneProcessor::PolyTuneProcessor()
     noteHooks.autoCapture.store (true);
     audioFolder = polytune::notes::AudioSidecar::defaultFolder();
     exportFolder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("PolyTune Exports");
+    timelineInit();         // ==== timeline features (TimelineFeatures.cpp) ====
     startTimerHz (30);
 }
 
 void PolyTuneProcessor::timerCallback()
 {
     pollNoteEditorJobs();   // note editor backend: imports, saved-audio loading, auto-align
+    pollTimelineFeatures(); // ==== timeline features: takes, clip follow, beat lock, from-store playback ====
     handleAsyncControl();   // live features: MIDI learn / CC values / scene recalls
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
@@ -295,6 +304,7 @@ PolyTuneProcessor::~PolyTuneProcessor()
     audioLoadCancel.store (true);
     if (audioLoadThread.joinable()) audioLoadThread.join();
     if (alignThread.joinable()) alignThread.join();
+    timelineShutdown();     // ==== timeline features ====
 }
 
 bool PolyTuneProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -359,6 +369,7 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     if (alignState.load() == 2) alignState.store (1);   // the collected input is gone: collect again
     previewKind.store (0);
     previewPos.store (-1.0);
+    timelinePrepare();      // ==== timeline features ====
 
     dryBuffer.setSize (2, currentBlock);
     dryDelay.prepare ({ sampleRate, (juce::uint32) currentBlock, 2 });
@@ -381,16 +392,20 @@ void PolyTuneProcessor::releaseResources() {}
 
 void PolyTuneProcessor::updateLatency (int mode)
 {
-    const int quality = (int) getF (apvts, "quality");
-    const int live = mode == 0 && getF (apvts, "liveMode") > 0.5f ? 1 : 0;
-    if (mode == activeMode && live == activeLive && (mode == 0 || quality == activeQuality)) return;
+    // ==== timeline features: A5 TRACKING. Tuned = the low-latency engines (mono: ultra-low latency,
+    // poly: Low Latency quality), Dry = no processing and no latency ====
+    const int track = trackingNow.load (std::memory_order_relaxed);
+    const int quality = track == 1 ? 0 : (int) getF (apvts, "quality");
+    const int live = mode == 0 && (getF (apvts, "liveMode") > 0.5f || track == 1) ? 1 : 0;
+    if (mode == activeMode && live == activeLive && track == activeTrack && (mode == 0 || quality == activeQuality)) return;
 
     activeMode = mode;
     activeQuality = quality;
     activeLive = live;
+    activeTrack = track;
     for (int ch = 0; ch < 2; ++ch) engineFor (mode, quality, ch)->reset();
 
-    const int lat = latencyFor (mode, quality);
+    const int lat = track == 2 ? 0 : latencyFor (mode, quality);
     harmony->setLeadLatency (lat);   // harmony bus lines up with the lead
     dryDelay.reset();
     dryDelay.setDelay ((float) lat);
@@ -495,6 +510,7 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     for (int i = 0; i < 128; ++i) midiHeldForGui[(size_t) i].store (midiHeld[(size_t) i], std::memory_order_relaxed);
 
     const int mode = (int) getF (apvts, "mode");
+    timelineBlockStart();   // ==== timeline features: tracking state, beat positions ====
     updateLatency (mode);
 
     polytune::TunerParams params;
@@ -528,6 +544,11 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     else if (wasPlaying)
         noteHooks.onInputAudio (blockTime, nullptr, 0, currentRate);                           // flush the last partial bin
     wasPlaying = playing;
+    // ==== timeline features: clip-follow input, take recording, then the input is replaced where
+    // timing edits / chosen takes play from the stored audio ====
+    timelineInput (buffer, numCh, numSamples, playing, blockTime);
+    const int trackState = trackingNow.load (std::memory_order_relaxed);
+    // ==== end of timeline features ====
 
     wetGain.setTargetValue (getF (apvts, "mix") * 0.01f);
     outGain.setTargetValue (juce::Decibels::decibelsToGain (getF (apvts, "output")));
@@ -547,12 +568,33 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     processHarmony (buffer, numSamples, mode);   // harmonies / doubles from the dry input
 
+    // ==== timeline features: A5 TRACKING "Dry" = the input passes untouched (no latency); channel 0
+    // is still analysed so the new performance is captured ====
+    if (trackState == 2)
+    {
+        if (playing && noteHooks.capturing())
+        {
+            float* scratch = dryBuffer.getWritePointer (0);
+            std::copy (buffer.getReadPointer (0), buffer.getReadPointer (0) + numSamples, scratch);
+            params.hooks = &trackCaptureHooks;
+            engineFor (mode, activeQuality, 0)->process (scratch, numSamples, params);
+        }
+        meterCount.store (0, std::memory_order_release);
+        return;
+    }
+    // ==== end of timeline features ====
+
     for (int ch = 0; ch < numCh; ++ch)
     {
         // Only channel 0 captures; other channels just read the overrides.
         params.hooks = playing ? (ch == 0 ? static_cast<polytune::PitchHooks*> (&noteHooks)
                                           : &noteHooks.overrideOnly())
                                : nullptr;
+        // ==== timeline features: a new performance (TRACKING, or a NEW TAKE being recorded) gets no
+        // note edits of an earlier take ====
+        if (playing && trackState == 1) params.hooks = ch == 0 ? static_cast<polytune::PitchHooks*> (&trackCaptureHooks) : &trackNoHooks;
+        else if (playing && takeArmed.load (std::memory_order_relaxed)) params.hooks = &trackNoHooks;
+        // ==== end of timeline features ====
         engineFor (mode, activeQuality, ch)->process (buffer.getWritePointer (ch), numSamples, params);
     }
 
@@ -892,7 +934,7 @@ void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& pa
     }
 
     float* pb = previewBuf.getWritePointer (0);
-    audioStore.read (previewRead, pb, n);
+    storePlayback.read (audioStore, previewRead, pb, n);   // timeline features: timing edits / chosen takes
 
     polytune::TunerParams pp = params;
     pp.hooks = &noteHooks.overrideOnly();       // apply the note edits, never capture
@@ -945,6 +987,7 @@ void PolyTuneProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("noteSession", mb.toBase64Encoding(), nullptr);
     // note editor: AUTO CAPTURE and the saved audio (written now if it changed)
     state.setProperty ("autoCapture", noteHooks.autoCapture.load(), nullptr);
+    saveTimelineState (state);   // ==== timeline features: takes, beat lock, options ====
     saveAudioIfChanged();
     {
         std::lock_guard<std::mutex> pl (persistMutex);
@@ -968,6 +1011,7 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
             const juce::String savedId = state.getProperty ("audioId").toString();
             state.removeProperty ("autoCapture", nullptr);
             state.removeProperty ("audioId", nullptr);
+            loadTimelineState (state);   // ==== timeline features: takes, beat lock, options ====
             if (savedId.isNotEmpty()) startAudioLoad (savedId);
             apvts.replaceState (state);
 
@@ -1042,13 +1086,24 @@ void PolyTuneProcessor::saveAudioIfChanged()
 {
     if (audioLoadBusy.load()) return;   // the saved audio is still being loaded: keep its id
     const uint64_t w = audioStore.writeCount();
+    // ==== timeline features: the takes' audio is saved with the store (sidecar version 2) ====
+    uint64_t takesRev = 0, savedTakesRev = 0;
+    bool sameWrites = false;
+    std::vector<polytune::notes::AudioSidecar::TakeAudio> takeAudio;
+    {
+        { std::lock_guard<std::mutex> pl (persistMutex); sameWrites = w == audioSavedWrites; savedTakesRev = audioSavedTakesRev; }
+        std::lock_guard<std::mutex> lock (sessionMutex);   // never held together with persistMutex
+        takesRev = takeBank.revision();
+        if (! (sameWrites && takesRev == savedTakesRev)) takeAudio = takeAudioForSave();
+    }
+    // ==== end of timeline features ====
     std::lock_guard<std::mutex> pl (persistMutex);
-    if (w == audioSavedWrites) return;
+    if (w == audioSavedWrites && takesRev == audioSavedTakesRev) return;
     juce::String newId;
     if (! audioStore.writtenSeconds().empty())
     {
         newId = juce::Uuid().toString();
-        if (! polytune::notes::AudioSidecar::save (audioStore, audioFolder, newId))
+        if (! polytune::notes::AudioSidecar::save (audioStore, audioFolder, newId, takeAudio.empty() ? nullptr : &takeAudio))
         {
             setJobStatus ("Could not save the captured audio to " + audioFolder.getFullPathName());
             return;
@@ -1061,6 +1116,7 @@ void PolyTuneProcessor::saveAudioIfChanged()
     audioIdOwned = newId.isNotEmpty();
     audioIdHandedOut = false;
     audioSavedWrites = w;
+    audioSavedTakesRev = takesRev;   // timeline features
 }
 
 void PolyTuneProcessor::startAudioLoad (const juce::String& id)
@@ -1210,13 +1266,17 @@ void PolyTuneProcessor::pollNoteEditorJobs()
         if (audioLoaded != nullptr)
         {
             polytune::notes::AudioSidecar::apply (audioStore, *audioLoaded);
+            applyLoadedTakes (*audioLoaded);   // ==== timeline features: take audio (sidecar v2) ====
             setJobStatus ("Saved audio loaded");
         }
         else setJobStatus ("The saved audio of this project was not found (" + audioLoadId + ")");
         audioLoaded.reset();
+        uint64_t takesRev = 0;   // timeline features: the loaded takes count as saved
+        { std::lock_guard<std::mutex> lock (sessionMutex); takesRev = takeBank.revision(); }
         {
             std::lock_guard<std::mutex> pl (persistMutex);
             audioSavedWrites = audioStore.writeCount();
+            audioSavedTakesRev = takesRev;
         }
         audioLoadBusy.store (false);
     }
@@ -1292,56 +1352,8 @@ float PolyTuneProcessor::snapToScale (float midi) const
 
 bool PolyTuneProcessor::renderOffline (double t0, double t1, juce::AudioBuffer<float>& out, int& rate)
 {
-    rate = audioStore.sampleRate();
-    if (rate <= 0 || ! (t1 > t0) || t0 < 0.0 || t1 - t0 > 30.0 * 60.0) return false;
-    const int mode = (int) getF (apvts, "mode");
-    std::unique_ptr<polytune::TunerEngine> eng;
-    if (mode == 0) eng = std::make_unique<polytune::MonoTuner>();
-    else { auto pt = std::make_unique<polytune::PolyTuner>(); pt->setQuality ((int) getF (apvts, "quality")); eng = std::move (pt); }
-    const int block = 512;
-    eng->prepare ((double) rate, block);
-    polytune::TunerParams p;
-    buildParams (p);
-    p.useMidiTargets = false;   // no MIDI while rendering offline
-    p.hooks = &noteHooks.overrideOnly();
-    const int lat = eng->latencySamples();
-    const int64_t s0 = (int64_t) std::llround (t0 * rate), s1 = (int64_t) std::llround (t1 * rate);
-    const int64_t pre = (int64_t) (rate / 2);
-    const int len = (int) (s1 - s0);
-    out.setSize (1, len);
-    out.clear();
-    float* o = out.getWritePointer (0);
-    const float w = getF (apvts, "mix") * 0.01f;
-    const float g = juce::Decibels::decibelsToGain (getF (apvts, "output"));
-    std::vector<float> buf ((size_t) block), dry ((size_t) block);
-    for (int64_t idx = s0 - pre; idx < s1 + lat; idx += block)
-    {
-        const double t = (double) idx / rate;
-        audioStore.read (t, buf.data(), block);
-        p.blockStartTime = t;
-        eng->process (buf.data(), block, p);
-        for (int i = 0; i < block; ++i)
-        {
-            const int64_t outIdx = idx + i - lat;   // output sample i is the input from `lat` samples earlier
-            if (outIdx < s0 || outIdx >= s1) continue;
-            o[outIdx - s0] = buf[(size_t) i];
-        }
-    }
-    if (w < 0.999f)
-    {
-        std::vector<float> d ((size_t) len);
-        audioStore.read (t0, d.data(), len);
-        for (int i = 0; i < len; ++i) o[i] = w * o[i] + (1.0f - w) * d[(size_t) i];
-    }
-    const int fade = juce::jmin (len / 2, (int) (0.005 * rate));
-    for (int i = 0; i < len; ++i)
-    {
-        float f = g;
-        if (i < fade) f *= (float) i / (float) fade;
-        if (len - 1 - i < fade) f *= (float) (len - 1 - i) / (float) fade;
-        o[i] *= f;
-    }
-    return true;
+    // ==== timeline features: the render lives in TimelineFeatures.cpp (RENDER HQ when hqExport is on) ====
+    return renderOfflineImpl (t0, t1, out, rate, hqExport.load());
 }
 
 static bool writeWavFile (const juce::File& file, const juce::AudioBuffer<float>& b, int rate)

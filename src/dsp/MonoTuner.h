@@ -119,10 +119,14 @@ public:
 
     MonoTuner() = default;
 
-    // Engine latency in ms (takes effect at the next prepare()). 22 ms = studio default.
+    static constexpr double kOfflineLatencyMs = 80.0;  // HQ render: room for whole-period grains down to ~25 Hz
+
+    // Engine latency in ms (takes effect at the next prepare()). 22 ms = studio default. Values above
+    // 22 ms (up to kOfflineLatencyMs) are for offline renders: the grain budget grows with it, so low
+    // notes keep classic one-grain-per-period PSOLA instead of sub-period grains.
     void setLatencyMs (double ms) noexcept
     {
-        latencyMs = std::isfinite (ms) ? (ms < kMinLatencyMs ? kMinLatencyMs : (ms > kLatencyMs ? kLatencyMs : ms)) : kLatencyMs;
+        latencyMs = std::isfinite (ms) ? (ms < kMinLatencyMs ? kMinLatencyMs : (ms > kOfflineLatencyMs ? kOfflineLatencyMs : ms)) : kLatencyMs;
     }
     double getLatencyMs() const noexcept { return latencyMs; }
 
