@@ -575,6 +575,31 @@ void PianoRoll::zoomToFit()
     repaint();
 }
 
+void PianoRoll::zoomToRange (double t0, double t1)
+{
+    if (! (t1 > t0) || getWidth() <= (int) keysW) return;
+    float lo = 200, hi = -200;
+    {
+        std::lock_guard<std::mutex> lock (proc.sessionMutex);
+        for (auto& n : proc.noteHooks.session().notes())
+        {
+            if (n.end <= t0 || n.start >= t1) continue;
+            lo = std::min (lo, std::min (n.originalCentre, displayPitch (n)));
+            hi = std::max (hi, std::max (n.originalCentre, displayPitch (n)));
+        }
+    }
+    const float w = (float) getWidth() - keysW, h = (float) getHeight() - rulerH;
+    pxPerSec = juce::jlimit (5.0, 4000.0, (double) w / juce::jmax (0.25, t1 - t0) * 0.94);
+    viewStart = t0 - (double) w * 0.03 / pxPerSec;
+    if (hi >= lo)
+    {
+        pxPerSemi = juce::jlimit (6.0f, 48.0f, h / juce::jmax (8.0f, hi - lo + 5.0f));
+        midiTop = hi + 2.5f + (h / pxPerSemi - (hi - lo + 5.0f)) * 0.5f;
+    }
+    followSuspended = true;
+    repaint();
+}
+
 void PianoRoll::revealTime (double t)
 {
     const double span = (double) ((float) getWidth() - keysW) / pxPerSec;
@@ -2113,7 +2138,13 @@ void NoteEditorPanel::pollStatus()
     undoBtn.setEnabled (roll.canUndo());
     redoBtn.setEnabled (roll.canRedo());
     if (autoBtn.getToggleState() != proc.noteHooks.autoCapture.load()) autoBtn.setToggleState (proc.noteHooks.autoCapture.load(), juce::dontSendNotification);
-    const auto st = proc.noteJobStatus();
+    auto st = proc.noteJobStatus();
+    if (proc.isARAActive())
+    {   // ARA 2: the notes are the shown clip's; the status line says so
+        const auto v = proc.araView();
+        if (v.serial != araViewSeen) { araViewSeen = v.serial; if (v.valid) roll.zoomToRange (v.modStart, v.modEnd); refreshInspector(); }
+        st = "ARA - " + proc.araStatus() + (st.isNotEmpty() ? " | " + st : juce::String());
+    }
     if (st != lastStatus)
     {
         lastStatus = st;

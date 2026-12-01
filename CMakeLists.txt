@@ -11,6 +11,27 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
 endif()
 
+# ARA 2 (Audio Random Access, e.g. Ableton Live 13, Studio One, Logic, Cubase, Reaper): JUCE needs
+# Celemony's ARA SDK. JUCE 8.0.4 expects ARA SDK 2.2.0 (JUCE docs/ARA.md). Pass
+# -DJUCE_GLOBAL_ARA_SDK_PATH=/path/to/ARA_SDK to use a local copy; otherwise it is fetched here
+# (Apache 2.0; only its ARA_API and ARA_Library submodules are needed). -DPOLYTUNE_ARA=OFF builds
+# the plain plug-in without ARA.
+option(POLYTUNE_ARA "Build PolyTune as an ARA 2 plug-in (VST3 / AU)" ON)
+if(POLYTUNE_ARA AND NOT JUCE_GLOBAL_ARA_SDK_PATH)
+    include(FetchContent)
+    FetchContent_Declare(ARA_SDK
+        GIT_REPOSITORY https://github.com/Celemony/ARA_SDK.git
+        GIT_TAG releases/2.2.0
+        GIT_SHALLOW TRUE
+        GIT_SUBMODULES ARA_API ARA_Library
+        GIT_SUBMODULES_RECURSE FALSE)
+    FetchContent_MakeAvailable(ARA_SDK)   # no CMakeLists.txt in the SDK root: this only downloads it
+    set(JUCE_GLOBAL_ARA_SDK_PATH "${ara_sdk_SOURCE_DIR}" CACHE PATH "ARA SDK (umbrella ARA_SDK folder)" FORCE)
+endif()
+if(POLYTUNE_ARA AND NOT EXISTS "${JUCE_GLOBAL_ARA_SDK_PATH}/ARA_API/ARAInterface.h")
+    message(FATAL_ERROR "ARA SDK not found at '${JUCE_GLOBAL_ARA_SDK_PATH}' (expected ARA_API/ARAInterface.h)")
+endif()
+
 # JUCE: use a local checkout if JUCE_DIR is given, otherwise fetch it.
 if(DEFINED JUCE_DIR)
     add_subdirectory(${JUCE_DIR} JUCE)
@@ -41,6 +62,12 @@ juce_add_plugin(PolyTune
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
+    # ARA 2: the host hands PolyTune each clip's audio (audio sources / playback regions). Non-ARA
+    # hosts load the same VST3 / AU as a normal effect.
+    IS_ARA_EFFECT ${POLYTUNE_ARA}
+    ARA_ANALYSIS_TYPES kARAContentTypeNotes
+    ARA_DOCUMENT_ARCHIVE_ID "\"com.rondell.polytune.aradocumentarchive.1\""
+    ARA_FACTORY_ID "\"com.rondell.polytune.arafactory\""
     VST3_CATEGORIES Fx Pitch Shift
     AU_MAIN_TYPE kAudioUnitType_MusicEffect)
 
@@ -53,7 +80,10 @@ target_sources(PolyTune PRIVATE
     # Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch)
     src/plugin/PluginProcessorMulti.cpp
     src/plugin/MultiTrackUi.cpp
-    src/plugin/TimelineUi.cpp)
+    src/plugin/TimelineUi.cpp
+    # ARA 2 (B6): document controller, clip analysis / archive / renderer, and the plug-in side
+    src/ara/PolyTuneARA.cpp
+    src/plugin/ARAFeatures.cpp)
 
 target_include_directories(PolyTune PRIVATE src src/dsp)
 

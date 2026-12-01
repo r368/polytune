@@ -21,10 +21,18 @@ namespace polytune::notes { class BatchJob; }
 // ---- end Phase 3 multi-track ----
 #include <mutex>
 #include <thread>
+#if JucePlugin_Enable_ARA
+ #include "ara/PolyTuneARA.h"   // ARA 2 (B6)
+#endif
 
 namespace polytune { class MonoTuner; class PolyTuner; class HarmonyEngine; }
 
-class PolyTuneProcessor : public juce::AudioProcessor, private juce::Timer,
+class PolyTuneProcessor : public juce::AudioProcessor,
+                         #if JucePlugin_Enable_ARA
+                          public juce::AudioProcessorARAExtension,   // ARA 2: playback renderer / editor view roles
+                          public polytune::ara::Instance,
+                         #endif
+                          private juce::Timer,
                           public polytune::link::LinkTarget   // Phase 3: LINK (BATCH APPLY from other instances)
 {
 public:
@@ -256,6 +264,35 @@ public:
 
     void pollMultiTrack();                          // the processor's timer (public so tests can pump it)
 
+    // =====================================================================================
+    //  ARA 2 (B6, src/plugin/ARAFeatures.cpp, src/ara/PolyTuneARA.*). When an ARA host (e.g. Ableton
+    //  Live 13 in Arrangement View) binds this instance to its document, PolyTune renders the clips
+    //  (playback regions) itself: each clip's audio is analysed once, its notes are edited in the Note
+    //  Editor (the working session holds the shown clip's notes in the clip's SOURCE time) and every
+    //  clip plays its source audio corrected with its own edits. Not bound (any non-ARA host, Live 12):
+    //  nothing below is active and the plug-in works exactly as before.
+    // =====================================================================================
+    bool isARAActive() const noexcept;               // bound to an ARA document
+    juce::String araStatus() const;                  // status line text ("" when not ARA)
+    struct ARAView
+    {
+        bool valid = false;                          // a clip is shown
+        juce::String name;                           // the clip (playback region) name
+        double modStart = 0.0, modEnd = 0.0;         // what the clip plays, in source time (editor time)
+        double playStart = 0.0;                      // where the clip starts on the song timeline
+        uint64_t serial = 0;                         // changes when another clip is shown
+    };
+    ARAView araView() const;
+    bool araRenderBusy() const;                      // a clip is still being read / analysed / rendered
+    uint64_t araRendersDone() const;
+    void pollARA();                                  // message thread (the timer calls it; public for tests)
+   #if JucePlugin_Enable_ARA
+    void araAnalysisSettings (polytune::notes::ImportJob::Settings& s) override;
+    void araWillDestroy (const void* object) override;
+    void araDocumentGone() override;
+   #endif
+    // ==== end ARA 2 ====
+
 private:
     void multiInit();
     void multiShutdown();
@@ -404,6 +441,34 @@ private:
     // ==== end of timeline features (private) =============================================================
 
 private:
+    // ---- ARA 2 (private) ----
+    void processBlockARA (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+   #if JucePlugin_Enable_ARA
+    void didBindToARA() noexcept override;
+    void araShowRegion (juce::ARAPlaybackRegion* region);
+    void araLoadWorking();                           // shown modification -> working session (sessionMutex NOT held)
+    void araLoadStoreAudio (bool force);             // shown source audio -> audioStore (Note Editor playback)
+    void araFlushWorking (bool force);               // working session -> shown modification
+    void araUpdateRenders();
+    polytune::ara::DocumentController* araDC = nullptr;
+    std::unique_ptr<polytune::ara::RenderEngine> araEngine;
+    juce::ARAPlaybackRegion* araRegion = nullptr;        // the clip shown in the Note Editor
+    polytune::ara::AudioModification* araMod = nullptr;  // its modification (in the working session)
+    uint64_t araLoadedEditRev = 0, araWorkingRev = 0;
+    const void* araStoreSource = nullptr;
+    uint64_t araStoreAudioRev = ~uint64_t (0);
+    int araStoreRate = 0;
+    double araLastFlush = 0.0;
+    uint64_t araSettingsHash = 0, araPendingHash = 0;
+    double araHashChangedAt = 0.0;
+    std::vector<const juce::ARAAudioModification*> araRendered;
+   #endif
+    std::atomic<double> araSongTime { 0.0 };         // audio thread -> message thread
+    std::atomic<bool> araPrepared { false };
+    std::atomic<uint64_t> araViewSerial { 0 };
+    juce::String araStatusText;                      // statusMutex
+    // ---- end ARA 2 ----
+
     void timerCallback() override;
     void buildParams (polytune::TunerParams& p);
     void updateLatency (int mode);

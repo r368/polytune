@@ -245,7 +245,11 @@ void NoteStrip::mouseDown (const juce::MouseEvent& e)
 
 //==============================================================================
 PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), display (p), noteStrip (p), notesPanel (p), harmonyPanel (p)
+    : AudioProcessorEditor (&p),
+     #if JucePlugin_Enable_ARA
+      AudioProcessorEditorARAExtension (&p),
+     #endif
+      proc (p), display (p), noteStrip (p), notesPanel (p), harmonyPanel (p)
 {
     setLookAndFeel (&lnf);
 
@@ -394,7 +398,15 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     setSize (1120, 760);
 }
 
-PolyTuneEditor::~PolyTuneEditor() { speedTimer.stopTimer(); setLookAndFeel (nullptr); }
+PolyTuneEditor::~PolyTuneEditor()
+{
+    speedTimer.stopTimer();
+    setLookAndFeel (nullptr);
+   #if JucePlugin_Enable_ARA
+    // ARA 2: a host keeps the selection only while the editor is open (the view clears it on close)
+    if (auto* v = proc.getEditorView<polytune::ara::EditorView>()) v->selectedRegions.clear();
+   #endif
+}
 
 void PolyTuneEditor::refreshSpeedButtons()
 {

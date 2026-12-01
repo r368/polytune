@@ -42,6 +42,7 @@ public:
     void selectAll();
     void clearAll();
     void zoomToFit();
+    void zoomToRange (double t0, double t1);   // ARA 2: show [t0, t1] (the shown clip) and the notes in it
     void setDetail (float detail01);                                   // re-split notes, edits kept
     void correctPitchMacro (float centreAmount, float driftAmount);    // Melodyne "Correct Pitch"
     // tool edits
@@ -327,4 +328,5 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     juce::String lastStatus;
     bool refreshing = false, wasImporting = false;
+    uint64_t araViewSeen = 0;          // ARA 2: the shown clip (zoom to it when it changes)
 };
