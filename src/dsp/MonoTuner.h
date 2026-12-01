@@ -265,6 +265,7 @@ private:
         float  shift = 0.0f;  // total pitch shift in semitones
         float  gain = 1.0f;   // created-vibrato tremolo gain (<= 1)
         bool   active = false;
+        float  noteFmt = 0.0f, noteGain = 1.0f;   // note editor: per-note formant (st) / gain (PitchHooks::noteExtras)
     };
 
     static constexpr int kFrameRing = 256;
@@ -474,6 +475,17 @@ private:
         f.shift = shift;
         f.gain = active ? 1.0f + vGain * (ampGain - 1.0f) : 1.0f;
         f.active = active && period > 1.0;
+        f.noteFmt = 0.0f; f.noteGain = 1.0f;
+        if (p.hooks != nullptr)   // note editor: per-note formant / gain (unvoiced: the note covering this time)
+        {
+            float nf = 0.0f, ng = 1.0f;
+            if (p.hooks->noteExtras (hostTime, voiced ? detMidi : std::numeric_limits<float>::quiet_NaN(), nf, ng)
+                && std::isfinite (nf) && std::isfinite (ng))
+            {
+                f.noteFmt = nf < -24.0f ? -24.0f : (nf > 24.0f ? 24.0f : nf);
+                f.noteGain = ng < 0.0f ? 0.0f : (ng > 16.0f ? 16.0f : ng);
+            }
+        }
         ++frameCount;
 
         if (voiced)
@@ -552,11 +564,12 @@ private:
         const double t0 = s - (double) latency; // nominal input position for this output time
         const Frame f = lookupFrame (t0);
         const bool active = f.active;
-        const float grainGain = f.gain;
+        const float grainGain = f.gain * f.noteGain;
 
         const double P = active ? std::clamp ((double) f.period, 2.0, maxPeriod) : passPeriod;
         const double r = active ? std::clamp (std::exp2 ((double) f.shift / 12.0), 0.25, 4.0) : 1.0;
         double g = preserveFormants ? formantFactor : r * formantFactor;
+        if (f.noteFmt != 0.0f) g *= std::exp2 ((double) f.noteFmt / 12.0);
         g = std::clamp (g, 0.25, 4.0);
 
         const double Pout = P / r;

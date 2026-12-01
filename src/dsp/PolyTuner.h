@@ -214,6 +214,7 @@ private:
         float ratio = 1.0f;
         float fmtNorm = 1.0f;    // smoothed per-voice loudness match of the formant correction
         float ampGain = 1.0f;    // created-vibrato tremolo gain for this voice
+        float noteGain = 1.0f, noteInvPhi = 1.0f;   // note editor: per-note gain / 2^(-formant/12) (PitchHooks::noteExtras)
         float dphi = 0.0f;       // accumulated output - input phase of the fundamental (wrapped)
     };
 
@@ -333,7 +334,9 @@ private:
 
         // ---- spectral envelope (formants) -------------------------------------------
         const float phi = (p.formantShiftSemis == 0.0f) ? 1.0f : std::exp2 (p.formantShiftSemis / 12.0f);
-        const bool needEnv = nPeaks > 0 && ((p.preserveFormants && anyShift) || phi != 1.0f);
+        bool noteFmt = false;   // a note-editor formant edit on any voice
+        for (const auto& v : voices_) if (v.active && v.noteInvPhi != 1.0f) noteFmt = true;
+        const bool needEnv = nPeaks > 0 && ((p.preserveFormants && anyShift) || phi != 1.0f || noteFmt);
         if (needEnv) computeEnvelope (fHigh, nRealPeaks);
         else envValid_ = false;
         envMode_ = needEnv ? (p.preserveFormants ? 1 : 2) : 0;
@@ -358,7 +361,7 @@ private:
                 const Peak& P = peaks_[(size_t) pk];
                 const float r = P.voice >= 0 ? voices_[(size_t) P.voice].ratio : baseRatio;
                 float g = 1.0f;
-                if (envMode_ != 0) g = envGain (P.freqBin * r, P.freqBin);
+                if (envMode_ != 0) g = envGain (P.freqBin * r, P.freqBin, P.voice >= 0 ? voices_[(size_t) P.voice].noteInvPhi : 1.0f);
                 peakGain_[(size_t) pk] = g;
                 const int slot = P.voice >= 0 ? P.voice : kMaxVoices;
                 const float a = mag_[(size_t) P.bin];
@@ -379,7 +382,7 @@ private:
                     normLive_[v] = true;
                 }
                 else { if (envMode_ == 0) nrm = 1.0f; normLive_[v] = false; }
-                vg[v] = nrm * (v < kMaxVoices ? voices_[(size_t) v].ampGain : 1.0f);
+                vg[v] = nrm * (v < kMaxVoices ? voices_[(size_t) v].ampGain * voices_[(size_t) v].noteGain : 1.0f);
             }
             for (int pk = 0; pk < nPeaks; ++pk)
             {
@@ -894,6 +897,13 @@ private:
                 V.sinceSeen = 0;
                 if (V.confirmed) { V.corr = cr.shift; V.ampGain = cr.ampGain; V.target = cr.target; }
                 else { V.corr = 0.0f; V.ampGain = 1.0f; V.target = V.midi; }
+                float nf = 0.0f, ng = 1.0f;   // note editor: per-note formant / gain of the note this voice sings
+                if (p.hooks != nullptr && p.hooks->noteExtras (frameTime_, V.midi, nf, ng) && std::isfinite (nf) && std::isfinite (ng))
+                {
+                    V.noteGain = ng < 0.0f ? 0.0f : (ng > 16.0f ? 16.0f : ng);
+                    V.noteInvPhi = (nf == 0.0f) ? 1.0f : std::exp2 (-(nf < -24.0f ? -24.0f : (nf > 24.0f ? 24.0f : nf)) / 12.0f);
+                }
+                else { V.noteGain = 1.0f; V.noteInvPhi = 1.0f; }
             }
             ++V.sinceSeen;
             const float semis = V.confirmed ? V.corr + base : base;
@@ -1100,9 +1110,10 @@ private:
         return logEnv_[(size_t) i] + f * (logEnv_[(size_t) (i + 1)] - logEnv_[(size_t) i]);
     }
 
-    float envGain (float m, float s) const noexcept
+    float envGain (float m, float s, float noteInvPhi = 1.0f) const noexcept
     {
-        const float target = envMode_ == 1 ? m * invPhi_ : s * invPhi_;
+        const float ip = invPhi_ * noteInvPhi;
+        const float target = envMode_ == 1 ? m * ip : s * ip;
         const float g = std::exp (envAt (target) - envAt (s));
         return std::clamp (g, 0.063f, 8.0f);
     }
