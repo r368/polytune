@@ -12,6 +12,7 @@
 #include "notes/Takes.h"           // timeline features
 #include "notes/BeatLock.h"        // timeline features
 #include "live/KeyDetector.h"
+#include "VoiceCharacter.h"        // ==== CHARACTER (F4) ====
 #include <deque>
 // ---- Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch) ----
 #include "notes/ChordTrack.h"
@@ -116,6 +117,19 @@ public:
     float harmonyVoicePitch (int voice) const;                // GUI meter, NaN = silent
     int   inputNoiseClass() const noexcept { return noiseClassForGui.load (std::memory_order_relaxed); }
     static juce::StringArray harmonyIntervalNames();
+
+    // ==== CHARACTER (F4): voice character for the lead and for the stack (harmonies + doubles) ====
+    // Parameters chr* (lead) and stk* (stack), appended at the end of the layout. A changed preset
+    // choice (chrPreset / stkPreset) sets its knobs on the message thread: the processor's timer calls
+    // pollCharacterPresets(), public so a host test can pump it. Restored states and recalled scenes
+    // keep their knob values (their preset choice counts as already applied).
+    void pollCharacterPresets();
+    static juce::StringArray characterPresetNames();
+    polytune::CharacterSettings characterSettings (bool stack) const;
+    // Test hook: true skips every CHARACTER code path (the host test proves the default output is
+    // bit-identical with and without them).
+    std::atomic<bool> characterBypassForTest { false };
+    // ==== end of CHARACTER ====
 
     // ==== Note editor backend: AUTO CAPTURE, saved audio, IMPORT AUDIO, offline render / export ====
     // (implemented in the "Note editor backend" block of PluginProcessor.cpp)
@@ -452,6 +466,13 @@ private:
     void processHarmony (const juce::AudioBuffer<float>& input, int numSamples, int mode);
     int  activeLive = -1;
     juce::SmoothedValue<float> leadGainSm, harmMixSm;
+
+    // ==== CHARACTER (F4) (audio thread state; prepared in prepareToPlay) ====
+    polytune::VoiceCharacter leadCharacter, stackCharacter, previewCharacter;
+    bool applyLeadCharacter (juce::AudioBuffer<float>& buffer, int numCh, int numSamples, int mode, const polytune::TunerParams& params);
+    std::atomic<int> chrPresetApplied { 0 }, stkPresetApplied { 0 };
+    void syncCharacterPresets();
+    // ==== end of CHARACTER ====
 
     juce::AudioBuffer<float> dryBuffer;
     juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::None> dryDelay { 1 << 16 };

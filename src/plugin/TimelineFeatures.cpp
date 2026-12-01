@@ -856,13 +856,39 @@ bool PolyTuneProcessor::renderOfflineImpl (double t0, double t1, juce::AudioBuff
     const float w = param (apvts, "mix") * 0.01f;
     const float g = juce::Decibels::decibelsToGain (param (apvts, "output"));
     std::vector<float> buf ((size_t) block);
+    // ==== CHARACTER (F4): the lead's character, on the tuned / dry mix like the live path ====
+    const auto chr = characterSettings (false);
+    const bool chrOn = ! chr.neutral();
+    polytune::VoiceCharacter chrFx;
+    std::vector<float> dryLine;   // the input, delayed by the engine latency (ring of lat + block)
+    if (chrOn)
+    {
+        chrFx.prepare ((double) rate, true);
+        dryLine.assign ((size_t) (lat + block), 0.0f);
+    }
+    size_t dryPos = 0;
+    // ==== end of CHARACTER ====
     for (int64_t idx = s0 - pre; idx < s1 + lat; idx += block)
     {
         const double t = (double) idx / rate;
         storePlayback.read (audioStore, t, buf.data(), block);   // timing edits / chosen takes included
+        if (chrOn)   // ==== CHARACTER (F4): keep the input for the dry part of the mix ====
+            for (int i = 0; i < block; ++i) dryLine[(dryPos + (size_t) lat + (size_t) i) % dryLine.size()] = buf[(size_t) i];
         p.blockStartTime = t;
         multiChordTargetsAt (p, t, baseMask, baseBypass);         // Phase 3: CHORD TARGETS
         eng->process (buf.data(), block, p);
+        if (chrOn)   // ==== CHARACTER (F4) ====
+        {
+            for (int i = 0; i < block; ++i)
+            {
+                const float d = dryLine[(dryPos + (size_t) i) % dryLine.size()];
+                buf[(size_t) i] = w * buf[(size_t) i] + (1.0f - w) * d;
+            }
+            dryPos = (dryPos + (size_t) block) % dryLine.size();
+            float* chs[1] { buf.data() };
+            chrFx.process (chs, 1, block, chr, polytune::characterHint (*eng, p.transposeSemis, p.referenceA4),
+                           polytune::characterHintDelay (lat, ! hq && mode == 0, (double) rate));
+        }
         for (int i = 0; i < block; ++i)
         {
             const int64_t outIdx = idx + i - lat;   // output sample i is the input from `lat` samples earlier
@@ -870,7 +896,7 @@ bool PolyTuneProcessor::renderOfflineImpl (double t0, double t1, juce::AudioBuff
             o[outIdx - s0] = buf[(size_t) i];
         }
     }
-    if (w < 0.999f)
+    if (w < 0.999f && ! chrOn)   // (CHARACTER on: the dry part was mixed in above)
     {
         std::vector<float> d ((size_t) len);
         storePlayback.read (audioStore, t0, d.data(), len);

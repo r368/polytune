@@ -216,6 +216,32 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
                     StringArray { "Always", "While DAW Records" }, 0));
     // ==== end of timeline features ====
 
+    // ==== CHARACTER (F4): voice character, lead + stack (appended, so existing automation indices stay) ====
+    {
+        const auto pct = AudioParameterFloatAttributes().withLabel ("%");
+        const auto bip = AudioParameterFloatAttributes();
+        for (int s = 0; s < 2; ++s)
+        {
+            const String px = s == 0 ? "chr" : "stk";
+            const String nm = s == 0 ? "Character " : "Stack Character ";
+            p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { px + "Preset", 1 }, nm + "Preset", characterPresetNames(), 0));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { px + "Gender", 1 }, nm + "Gender",
+                            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f, bip));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { px + "Bright", 1 }, nm + "Brightness",
+                            NormalisableRange<float> (-100.0f, 100.0f, 0.1f), 0.0f, bip));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { px + "Breath", 1 }, nm + "Breathiness",
+                            NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pct));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { px + "Grit", 1 }, nm + "Grit",
+                            NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pct));
+            p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { px + "Nasal", 1 }, nm + "Nasal",
+                            NormalisableRange<float> (0.0f, 100.0f, 0.1f), 0.0f, pct));
+            if (s == 1)
+                p.push_back (std::make_unique<AudioParameterFloat> (ParameterID { "stkWidth", 1 }, "Stack Width",
+                                NormalisableRange<float> (0.0f, 200.0f, 0.1f), 100.0f, pct));
+        }
+    }
+    // ==== end of CHARACTER ====
+
     return { p.begin(), p.end() };
 }
 
@@ -269,6 +295,7 @@ void PolyTuneProcessor::timerCallback()
     pollTimelineFeatures(); // ==== timeline features: takes, clip follow, beat lock, from-store playback ====
     pollMultiTrack();       // Phase 3 multi-track: chord recording, LINK sync, batch
     handleAsyncControl();   // live features: MIDI learn / CC values / scene recalls
+    pollCharacterPresets(); // ==== CHARACTER (F4): preset choice -> knobs ====
     std::lock_guard<std::mutex> lock (sessionMutex);
     noteHooks.overridesEnabled.store (getF (apvts, "useEdits") > 0.5f, std::memory_order_relaxed);
     noteHooks.pump();
@@ -359,6 +386,11 @@ void PolyTuneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     previewMono->prepare (sampleRate, currentBlock);
     for (auto& e : previewPoly) e->prepare (sampleRate, currentBlock);
+    // ==== CHARACTER (F4) ====
+    leadCharacter.prepare (sampleRate, true);      // one breath noise for both channels: a centred lead stays centred
+    stackCharacter.prepare (sampleRate, false);    // independent noise per side: the breath is as wide as the stack
+    previewCharacter.prepare (sampleRate, true);
+    // ==== end of CHARACTER ====
     previewBuf.setSize (1, currentBlock);
     {   // note editor: a new sample rate drops the stored audio; keep it by saving / reloading the sidecar
         const int oldRate = audioStore.sampleRate();
@@ -410,6 +442,7 @@ void PolyTuneProcessor::updateLatency (int mode)
     activeLive = live;
     activeTrack = track;
     for (int ch = 0; ch < 2; ++ch) engineFor (mode, quality, ch)->reset();
+    leadCharacter.reset();   // ==== CHARACTER (F4): its voicing hints belonged to the old engine ====
 
     const int lat = track == 2 ? 0 : latencyFor (mode, quality);
     harmony->setLeadLatency (lat);   // harmony bus lines up with the lead
@@ -626,6 +659,11 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
     else if (previewKind.load (std::memory_order_acquire) != 0) renderPreview (mode, params, numSamples);
     const float* prev = previewActiveThisBlock ? previewBuf.getReadPointer (0) : nullptr;
 
+    // ==== CHARACTER (F4): the lead's character, on the lead (tuned / dry mix) before Lead Level ====
+    const bool chrLead = ! characterBypassForTest.load (std::memory_order_relaxed)
+                      && applyLeadCharacter (buffer, numCh, numSamples, mode, params);
+    // ==== end of CHARACTER ====
+
     const bool guard = getF (apvts, "clipGuard") > 0.5f;
     leadGainSm.setTargetValue (juce::Decibels::decibelsToGain (getF (apvts, "leadLevel"), -60.0f));
     harmMixSm.setTargetValue (getF (apvts, "harmMix") * 0.01f);
@@ -641,7 +679,10 @@ void PolyTuneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         {
             auto* d = buffer.getWritePointer (ch);
             const float h = hm == 0.0f ? 0.0f : hm * (numCh == 1 ? 0.5f * (hb[0][i] + hb[1][i]) : hb[ch][i]);
-            d[i] = ((w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i]) * lead + h + (prev != nullptr ? prev[i] : 0.0f)) * g;
+            if (chrLead)   // ==== CHARACTER (F4): the tuned / dry mix was made (and shaped) above ====
+                d[i] = (d[i] * lead + h + (prev != nullptr ? prev[i] : 0.0f)) * g;
+            else
+                d[i] = ((w * d[i] + (1.0f - w) * dryBuffer.getReadPointer (ch)[i]) * lead + h + (prev != nullptr ? prev[i] : 0.0f)) * g;
             const float a = std::abs (d[i]);
             if (a > peak) peak = a;
         }
@@ -714,6 +755,12 @@ void PolyTuneProcessor::processHarmony (const juce::AudioBuffer<float>& input, i
     hp.midiHeld = midiHeld;
     hp.referenceA4 = getF (apvts, "a4");
     hp.sensitivity = getF (apvts, "sensitivity") * 0.01f;
+    // ==== CHARACTER (F4): Stack Gender / Grit act per voice inside the harmony engine ====
+    const bool chrOn = ! characterBypassForTest.load (std::memory_order_relaxed);
+    const polytune::CharacterSettings stk = chrOn ? characterSettings (true) : polytune::CharacterSettings {};
+    hp.formantShiftSemis = stk.genderSemis();
+    hp.grit = polytune::CharacterSettings::clampf (stk.grit, 0.0f, 100.0f) * 0.01f;
+    // ==== end of CHARACTER ====
 
     const bool want = hp.anyVoice() && getF (apvts, "harmMix") > 0.0f;
     if (! want || harmonyBus.getNumSamples() < numSamples || (int) harmonyIn.size() < numSamples)
@@ -722,7 +769,7 @@ void PolyTuneProcessor::processHarmony (const juce::AudioBuffer<float>& input, i
         harmonyBus.clear();
         return;
     }
-    if (! harmonyRunning) { harmony->reset(); harmonyRunning = true; }
+    if (! harmonyRunning) { harmony->reset(); stackCharacter.reset(); harmonyRunning = true; }
     const int numCh = juce::jmin (2, input.getNumChannels());
     for (int i = 0; i < numSamples; ++i)
     {
@@ -731,9 +778,113 @@ void PolyTuneProcessor::processHarmony (const juce::AudioBuffer<float>& input, i
         harmonyIn[(size_t) i] = numCh > 0 ? x / (float) numCh : 0.0f;
     }
     harmony->process (harmonyIn.data(), harmonyBus.getWritePointer (0), harmonyBus.getWritePointer (1), numSamples, hp);
+
+    // ==== CHARACTER (F4): the stack's Brightness, Breathiness, Nasal and Width on the harmony bus
+    // (Gender and Grit were applied per voice above), gated by the lead's voicing as the engine saw it ====
+    if (chrOn)
+    {
+        polytune::CharacterSettings bus = stk;
+        bus.gender = 0.0f; bus.grit = 0.0f;
+        polytune::VoiceCharacter::Hint hint;
+        hint.voiced = harmony->leadVoiced();
+        float* ch[2] { harmonyBus.getWritePointer (0), harmonyBus.getWritePointer (1) };
+        stackCharacter.process (ch, 2, numSamples, bus, hint, harmony->voicingDelay());
+    }
+    // ==== end of CHARACTER ====
 }
 
 float PolyTuneProcessor::harmonyVoicePitch (int voice) const { return harmony->voicePitch (voice); }
+
+//==============================================================================
+// ==== CHARACTER (F4): voice character for the lead and the stack ====
+//==============================================================================
+namespace
+{
+    // [0] = preset choice, then Gender, Brightness, Breathiness, Grit, Nasal, Width (stack only)
+    const char* const kChrIds[2][7] { { "chrPreset", "chrGender", "chrBright", "chrBreath", "chrGrit", "chrNasal", nullptr },
+                                      { "stkPreset", "stkGender", "stkBright", "stkBreath", "stkGrit", "stkNasal", "stkWidth" } };
+}
+
+juce::StringArray PolyTuneProcessor::characterPresetNames()
+{
+    juce::StringArray n;
+    for (const auto& pr : polytune::characterPresets()) n.add (pr.name);
+    return n;
+}
+
+polytune::CharacterSettings PolyTuneProcessor::characterSettings (bool stack) const
+{
+    const auto& ids = kChrIds[stack ? 1 : 0];
+    polytune::CharacterSettings c;
+    c.gender     = getF (apvts, ids[1]);
+    c.brightness = getF (apvts, ids[2]);
+    c.breath     = getF (apvts, ids[3]);
+    c.grit       = getF (apvts, ids[4]);
+    c.nasal      = getF (apvts, ids[5]);
+    c.width      = stack ? getF (apvts, ids[6]) : 100.0f;
+    return c;
+}
+
+// Lead: the tuned / dry mix (Mix knob) is made here, shaped by the character, and the mixing loop
+// then skips its own tuned / dry step (returns true). Neutral and settled: nothing is touched, the
+// mixing loop runs exactly as without CHARACTER (returns false).
+bool PolyTuneProcessor::applyLeadCharacter (juce::AudioBuffer<float>& buffer, int numCh, int numSamples, int mode,
+                                            const polytune::TunerParams& params)
+{
+    const auto cs = characterSettings (false);
+    auto* eng = engineFor (mode, activeQuality, 0);
+    const auto hint = polytune::characterHint (*eng, params.transposeSemis, params.referenceA4);
+    const int delay = polytune::characterHintDelay (latencyFor (mode, activeQuality), mode == 0, currentRate);
+    float* ch[2] { buffer.getWritePointer (0), numCh > 1 ? buffer.getWritePointer (1) : nullptr };
+    if (cs.neutral() && leadCharacter.isIdle())
+    {
+        leadCharacter.process (ch, numCh, numSamples, cs, hint, delay);   // bit-exact no-op; keeps its voicing timeline
+        return false;
+    }
+    auto w = wetGain;   // the same Mix ramp the mixing loop will step through
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float wi = w.getNextValue();
+        for (int c = 0; c < numCh; ++c)
+            ch[c][i] = wi * ch[c][i] + (1.0f - wi) * dryBuffer.getReadPointer (c)[i];
+    }
+    leadCharacter.process (ch, numCh, numSamples, cs, hint, delay);
+    return true;
+}
+
+void PolyTuneProcessor::pollCharacterPresets()
+{
+    const auto& table = polytune::characterPresets();
+    for (int s = 0; s < 2; ++s)
+    {
+        auto& applied = s == 0 ? chrPresetApplied : stkPresetApplied;
+        const int idx = (int) getF (apvts, kChrIds[s][0]);
+        if (idx == applied.load (std::memory_order_relaxed)) continue;
+        applied.store (idx, std::memory_order_relaxed);
+        if (idx < 0 || idx >= (int) table.size()) continue;
+        const auto& pr = table[(size_t) idx];
+        const float vals[6] { pr.gender, pr.brightness, pr.breath, pr.grit, pr.nasal, pr.width };
+        for (int k = 1; k < 7; ++k)
+        {
+            if (kChrIds[s][k] == nullptr) continue;
+            if (auto* prm = apvts.getParameter (kChrIds[s][k]))
+            {
+                const float v = prm->convertTo0to1 (vals[k - 1]);
+                if (std::abs (prm->getValue() - v) < 1.0e-7f) continue;
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost (v);
+                prm->endChangeGesture();
+            }
+        }
+    }
+}
+
+void PolyTuneProcessor::syncCharacterPresets()
+{
+    chrPresetApplied.store ((int) getF (apvts, kChrIds[0][0]), std::memory_order_relaxed);
+    stkPresetApplied.store ((int) getF (apvts, kChrIds[1][0]), std::memory_order_relaxed);
+}
+// ==== end of CHARACTER ====
 
 void PolyTuneProcessor::handleLiveMidi (const juce::MidiMessage& m)
 {
@@ -891,6 +1042,7 @@ void PolyTuneProcessor::recallScene (int index)
             prm->setValueNotifyingHost (v);
             prm->endChangeGesture();
         }
+        syncCharacterPresets();   // ==== CHARACTER (F4): the scene's knob values win over its preset choice ====
         return;
     }
 }
@@ -951,6 +1103,7 @@ void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& pa
     {
         previewSeen = seq;
         eng->reset();
+        previewCharacter.reset();   // ==== CHARACTER (F4) ====
         previewRead = from - kPreviewPreRoll;   // a little lead-in so pitch detection has settled when `from` is heard
         previewFadeIn = 0;
     }
@@ -963,6 +1116,15 @@ void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& pa
     pp.blockStartTime = previewRead;
     multiChordTargetsAt (pp, previewRead, params.pitchClassMask, params.pitchClassBypass);   // Phase 3: CHORD TARGETS
     eng->process (pb, n, pp);
+    // ==== CHARACTER (F4): the note audition sounds like the lead ====
+    if (! characterBypassForTest.load (std::memory_order_relaxed))
+    {
+        float* chs[1] { pb };
+        previewCharacter.process (chs, 1, n, characterSettings (false),
+                                  polytune::characterHint (*eng, pp.transposeSemis, pp.referenceA4),
+                                  polytune::characterHintDelay (eng->latencySamples(), mode == 0, currentRate));
+    }
+    // ==== end of CHARACTER ====
 
     // Output time of this block = input time - latency.
     const double heard = previewRead - latSec;
@@ -988,7 +1150,7 @@ void PolyTuneProcessor::renderPreview (int mode, const polytune::TunerParams& pa
 
     if (heard + blockSec >= to)
     {
-        if (kind == 1) { previewRead = from - kPreviewPreRoll; previewFadeIn = 0; eng->reset(); }   // loop the note
+        if (kind == 1) { previewRead = from - kPreviewPreRoll; previewFadeIn = 0; eng->reset(); previewCharacter.reset(); }   // loop the note
         else { previewKind.store (0); previewPos.store (-1.0); }
     }
 }
@@ -1039,6 +1201,7 @@ void PolyTuneProcessor::setStateInformation (const void* data, int sizeInBytes)
             if (savedId.isNotEmpty()) startAudioLoad (savedId);
             multiLoadState (state);   // Phase 3 multi-track (removes its properties)
             apvts.replaceState (state);
+            syncCharacterPresets();   // ==== CHARACTER (F4): keep the restored knob values ====
 
             juce::MemoryBlock mb;
             if (encoded.isNotEmpty() && mb.fromBase64Encoding (encoded))
