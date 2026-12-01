@@ -5,6 +5,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "../../src/plugin/NoteEditor.h"
 #include <cstdio>
+#include <functional>
 
 struct FakePlayHead : juce::AudioPlayHead
 {
@@ -95,7 +96,7 @@ static void runPass (PolyTuneProcessor& p, FakePlayHead& ph, double seconds, juc
         if (b % 4 == 0)
         {
             std::lock_guard<std::mutex> l (p.sessionMutex); p.noteHooks.pump();
-            if (p.noteHooks.captureArmed.load()) p.audioStore.ensure (ph.time - 0.5, ph.time + 6.0);   // what the plugin's timer does
+            if (p.noteHooks.capturing()) p.audioStore.ensure (ph.time - 0.5, ph.time + 6.0);   // what the plugin's timer does
         }
     }
     std::lock_guard<std::mutex> l (p.sessionMutex);
@@ -143,6 +144,353 @@ static void snapshot (juce::Component& c, const juce::File& f)
     juce::FileOutputStream os (f); juce::PNGImageFormat png; png.writeImageToStream (img, os);
 }
 
+// =====================================================================================
+//  Note editor features (own block): IMPORT AUDIO (+ auto-align), AUTO CAPTURE, saved audio,
+//  per-note gain / mute / formant in the engines and the preview, offline render and exports.
+// =====================================================================================
+using CheckFn = std::function<void (bool, const juce::String&)>;
+
+static std::unique_ptr<PolyTuneProcessor> makeProc (FakePlayHead& ph, int mode, const juce::File& audioFolder)
+{
+    std::unique_ptr<PolyTuneProcessor> q (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    q->audioFolder = audioFolder;
+    q->setPlayHead (&ph);
+    setParam (*q, "mode", (float) mode); setParam (*q, "key", 0); setParam (*q, "scale", 1); setParam (*q, "retune", 0);
+    q->prepareToPlay (48000.0, 512);
+    return q;
+}
+
+// Waits (message thread) for the background jobs; false on timeout.
+static bool waitJobs (PolyTuneProcessor& q, std::function<bool()> done, double seconds = 60.0)
+{
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    while (! done())
+    {
+        q.pollNoteEditorJobs();
+        if (juce::Time::getMillisecondCounterHiRes() - t0 > seconds * 1000.0) return false;
+        juce::Thread::sleep (5);
+    }
+    q.pollNoteEditorJobs();
+    return true;
+}
+
+static float rmsOf (const float* x, int n) { double s = 0; for (int i = 0; i < n; ++i) s += (double) x[i] * x[i]; return n > 0 ? (float) std::sqrt (s / n) : 0.0f; }
+
+static float storeRms (PolyTuneProcessor& q, double t0, double t1)
+{
+    std::vector<float> v ((size_t) ((t1 - t0) * 48000.0));
+    q.audioStore.read (t0, v.data(), (int) v.size());
+    return rmsOf (v.data(), (int) v.size());
+}
+
+static float spectralCentroid (const juce::AudioBuffer<float>& b, double t0)
+{
+    const int order = 14, n = 1 << order; juce::dsp::FFT fft (order);
+    std::vector<float> d ((size_t) n * 2, 0.0f);
+    const int s0 = (int) (t0 * 48000.0);
+    for (int i = 0; i < n && s0 + i < b.getNumSamples(); ++i)
+        d[(size_t) i] = b.getSample (0, s0 + i) * (0.5f - 0.5f * std::cos (2.0f * juce::MathConstants<float>::pi * i / n));
+    fft.performFrequencyOnlyForwardTransform (d.data());
+    double num = 0, den = 0;
+    for (int k = 1; k < n / 2; ++k) { const double f = k * 48000.0 / n; num += f * d[(size_t) k]; den += d[(size_t) k]; }
+    return den > 0 ? (float) (num / den) : 0.0f;
+}
+
+static void noteEditorFeatureTests (const CheckFn& check, const juce::File& out)
+{
+    using namespace polytune::notes;
+    const juce::File audioDir = out.getChildFile ("audio_sidecar");
+    audioDir.deleteRecursively();
+    audioDir.createDirectory();
+
+    // The test vocal (4 sung notes) rendered once at 48 kHz and at 44.1 kHz (FLAC).
+    const double truthStart[] = { 0.10, 0.88, 1.40, 2.58 }, truthMidi[] = { 62.20, 63.75, 67.15, 64.70 };
+    juce::AudioBuffer<float> vox (1, (int) (3.6 * 48000));
+    for (int i = 0; i < vox.getNumSamples(); ++i) vox.setSample (0, i, vocal (i / 48000.0, 0));
+    const juce::File wavFile = out.getChildFile ("import_vocal.wav"), flacFile = out.getChildFile ("import_vocal_44k.flac");
+    {
+        wavFile.deleteFile();
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os (wavFile.createOutputStream().release());
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), 48000.0, 1, 24, {}, 0));
+        os.release(); w->writeFromAudioSampleBuffer (vox, 0, vox.getNumSamples());
+    }
+    {
+        flacFile.deleteFile();
+        juce::AudioBuffer<float> v44 (2, (int) (3.6 * 44100));   // stereo file: imported as the channel average
+        std::vector<float> r ((size_t) v44.getNumSamples());
+        juce::LagrangeInterpolator li; li.process (48000.0 / 44100.0, vox.getReadPointer (0), r.data(), (int) r.size(), vox.getNumSamples(), 0);
+        for (int i = 0; i < v44.getNumSamples(); ++i) { v44.setSample (0, i, 1.2f * r[(size_t) i]); v44.setSample (1, i, 0.8f * r[(size_t) i]); }
+        juce::FlacAudioFormat flac;
+        std::unique_ptr<juce::OutputStream> os (flacFile.createOutputStream().release());
+        std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), 44100.0, 2, 24, {}, 0));
+        os.release(); w->writeFromAudioSampleBuffer (v44, 0, v44.getNumSamples());
+    }
+
+    auto notesMatch = [&] (PolyTuneProcessor& q, double offset, int& good, int& count)
+    {
+        std::lock_guard<std::mutex> l (q.sessionMutex);
+        good = 0; count = 0;
+        for (auto& n : q.noteHooks.session().notes())
+        {
+            if (n.start < offset - 0.5 || n.start > offset + 4.0) continue;
+            ++count;
+            std::printf ("  import note %.3f-%.3f centre %.3f\n", n.start, n.end, n.originalCentre);
+            for (int k = 0; k < 4; ++k)
+                if (std::abs (n.start - (offset + truthStart[k])) < 0.06 && std::abs (n.originalCentre - truthMidi[k]) < 0.08) ++good;
+        }
+    };
+
+    FakePlayHead ph;
+    // ---- IMPORT AUDIO: no real-time pass at all -------------------------------------------------
+    {
+        auto q = makeProc (ph, 0, audioDir);
+        juce::String err;
+        const bool started = q->startImport (wavFile, 2.0, false, err);
+        float maxProgress = 0.0f;
+        const bool finished = waitJobs (*q, [&] { maxProgress = juce::jmax (maxProgress, q->importProgress()); return ! q->isImporting(); });
+        std::printf ("import: %s, status '%s'\n", err.toRawUTF8(), q->noteJobStatus().toRawUTF8());
+        int good = 0, count = 0; notesMatch (*q, 2.0, good, count);
+        check (started && finished && count == 4 && good == 4, "IMPORT AUDIO (WAV at 2.0 s, no playback): 4 notes at the sung times + 2 s, centres within 8 cents");
+        check (q->hasImport() && std::abs (q->lastImportStart() - 2.0) < 1e-9, "import placed at 2.0 s");
+        // the AudioStore holds the file, sample for sample (16-bit), at 2.0 s
+        std::vector<float> st ((size_t) vox.getNumSamples());
+        q->audioStore.read (2.0, st.data(), (int) st.size());
+        float maxErr = 0.0f;
+        for (int i = 0; i < vox.getNumSamples(); ++i) maxErr = juce::jmax (maxErr, std::abs (st[(size_t) i] - vox.getSample (0, i)));
+        check (maxErr < 2.0f / 32767.0f && ! q->audioStore.hasAudio (1.0) && q->audioStore.hasAudio (5.0), "AudioStore holds the imported file at 2.0 s (max error " + juce::String (maxErr * 32767.0f, 2) + " LSB)");
+        {
+            std::lock_guard<std::mutex> l (q->sessionMutex);
+            const auto& s = q->noteHooks.session();
+            check (s.isCovered (2.1) && s.isCovered (5.5) && ! s.isCovered (1.0) && s.waveformBinCount() >= 3500, "imported range covered (AUTO CAPTURE leaves it alone) and has a waveform");
+        }
+        // a 44.1 kHz stereo FLAC, placed at 10 s: resampled into the 48 kHz store
+        const bool started2 = q->startImport (flacFile, 10.0, false, err);
+        waitJobs (*q, [&] { return ! q->isImporting(); });
+        notesMatch (*q, 10.0, good, count);
+        const float rmsA = storeRms (*q, 2.0, 5.6), rmsB = storeRms (*q, 10.0, 13.6);
+        std::printf ("import 44.1k flac: rms %.4f vs %.4f\n", rmsB, rmsA);
+        check (started2 && count == 4 && good == 4 && std::abs (rmsB / rmsA - 1.0f) < 0.02f, "IMPORT AUDIO of a 44.1 kHz stereo FLAC: same notes, audio resampled into the store");
+        {
+            int g0 = 0, c0 = 0; notesMatch (*q, 2.0, g0, c0);
+            check (c0 == 4 && g0 == 4, "the first import is still there");
+        }
+        // bad file
+        juce::String err3;
+        const juce::File bad = out.getChildFile ("not_audio.wav");
+        bad.replaceWithText ("hello");
+        q->startImport (bad, 0.0, false, err3);
+        waitJobs (*q, [&] { return ! q->isImporting(); });
+        check (q->noteJobStatus().startsWith ("Import failed"), "a file that is not audio is refused: " + q->noteJobStatus());
+
+        // nudge: the import moves with its notes and audio
+        double startBefore = 0.0;
+        { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) if (n.start > 9.5) { startBefore = n.start; break; } }
+        q->nudgeImport (0.05);
+        double startAfter = 0.0;
+        { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) if (n.start > 9.5) { startAfter = n.start; break; } }
+        check (std::abs (q->lastImportStart() - 10.05) < 1e-9 && std::abs (startAfter - startBefore - 0.05) < 0.002
+               && std::abs (storeRms (*q, 10.05, 13.65) / rmsB - 1.0f) < 0.01f && storeRms (*q, 10.0, 10.04) < 1e-6f,
+               "nudge +50 ms moves the import's notes and audio");
+
+        // offline render and exports of the imported vocal (auto-tune: C major)
+        {
+            juce::AudioBuffer<float> r; int rate = 0;
+            double n2s = 2.88, n2e = 3.33;
+            { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) if (n.start > 2.5 && n.start < 3.2) { n2s = n.start; n2e = n.end; } }
+            const bool ok = q->renderOffline (n2s, n2e + 0.2, r, rate);
+            const float m = ok ? pitchIn (r, 0.12, 315, 345) : 0.0f;
+            std::printf ("render: note 2 (sung 63.75) rendered at %.3f\n", m);
+            check (ok && rate == 48000 && std::abs (m - 64.0f) < 0.1f, "RENDER: offline render of the stored audio is auto-tuned (63.75 -> E4)");
+            const juce::File mid = out.getChildFile ("export_test.mid");
+            const bool okMidi = q->exportMidi (mid, {}, true);
+            juce::MidiFile mf; juce::FileInputStream is (mid);
+            std::vector<int> pitches; int bends = 0;
+            if (okMidi && mf.readFrom (is))
+                for (int t = 0; t < mf.getNumTracks(); ++t)
+                    for (auto* e : *mf.getTrack (t))
+                    {
+                        if (e->message.isNoteOn()) pitches.push_back (e->message.getNoteNumber());
+                        if (e->message.isPitchWheel()) ++bends;
+                    }
+            std::printf ("midi: %d notes, %d bends\n", (int) pitches.size(), bends);
+            check (pitches.size() == 8 && pitches[0] == 62 && pitches[1] == 64 && pitches[2] == 67 && pitches[3] == 65 && bends > 50,
+                   "EXPORT MIDI: both imports as 8 notes (62 64 67 65 x2) with pitch bend");
+            const juce::File folder = out.getChildFile ("export_notes");
+            folder.deleteRecursively();
+            std::vector<uint32_t> ids;
+            { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) if (n.start < 6.0) ids.push_back (n.id); }
+            const auto files = q->exportNotesAudio (folder, ids, false);
+            const auto phr = q->exportNotesAudio (folder, ids, true, 0.3);
+            bool lensOk = files.size() == 4;
+            for (auto& f : files)
+            {
+                juce::AudioFormatManager fm; fm.registerBasicFormats();
+                std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (f));
+                lensOk = lensOk && rd != nullptr && rd->lengthInSamples > 0.3 * 48000 && rd->lengthInSamples < 1.3 * 48000;
+            }
+            check (lensOk && phr.size() == 1, "EXPORT notes as WAV: 4 note files, 1 phrase file (" + juce::String (files.size()) + ", " + juce::String (phr.size()) + ")");
+        }
+    }
+
+    // ---- IMPORT AUDIO + auto-align to the playing input ---------------------------------------
+    {
+        auto q = makeProc (ph, 0, audioDir);
+        juce::String err;
+        q->startImport (wavFile, 2.0, true, err);   // placed at 2.0, but the clip really starts at 2.3
+        waitJobs (*q, [&] { return ! q->isImporting(); });
+        check (q->isAlignPending(), "auto-align armed after the import");
+        const int block = 512; const double clip = 2.3;
+        juce::AudioBuffer<float> buf (2, block); juce::MidiBuffer midi;
+        ph.playing = true;
+        for (int b = 0; b < (int) (9.0 * 48000 / block); ++b)
+        {
+            ph.time = b * block / 48000.0;
+            for (int i = 0; i < block; ++i)
+            {
+                const int idx = (int) std::lround ((ph.time + i / 48000.0 - clip) * 48000.0);
+                const float v = idx >= 0 && idx < vox.getNumSamples() ? vox.getSample (0, idx) : 0.0f;
+                buf.setSample (0, i, v); buf.setSample (1, i, v);
+            }
+            q->processBlock (buf, midi);
+            if (b % 4 == 0) { q->pollNoteEditorJobs(); std::lock_guard<std::mutex> l (q->sessionMutex); q->noteHooks.pump(); q->audioStore.ensure (ph.time - 0.5, ph.time + 6.0); }
+        }
+        waitJobs (*q, [&] { return ! q->isAlignPending(); }, 20.0);
+        std::printf ("auto-align: import now at %.5f (%s)\n", q->lastImportStart(), q->noteJobStatus().toRawUTF8());
+        int good = 0, count = 0; notesMatch (*q, clip, good, count);
+        std::vector<float> st ((size_t) vox.getNumSamples());
+        q->audioStore.read (clip, st.data(), (int) st.size());
+        float maxErr = 0.0f;
+        for (int i = 0; i < vox.getNumSamples(); ++i) maxErr = juce::jmax (maxErr, std::abs (st[(size_t) i] - vox.getSample (0, i)));
+        check (std::abs (q->lastImportStart() - clip) < 0.0005 && good == 4 && count == 4,
+               "AUTO-ALIGN: the first playback moved the import from 2.0 s to the clip at 2.3 s (" + juce::String (q->lastImportStart(), 5) + ")");
+        check (maxErr < 0.02f, "auto-aligned audio lines up with the input (max diff " + juce::String (maxErr, 4) + ")");
+    }
+
+    // ---- AUTO CAPTURE (on by default) + saved audio ----------------------------------------------
+    juce::MemoryBlock stateA;
+    juce::String idA;
+    {
+        auto q = makeProc (ph, 0, audioDir);
+        check (q->noteHooks.autoCapture.load(), "AUTO CAPTURE is on by default");
+        runPass (*q, ph, 3.6, nullptr, vocal);   // no CAPTURE press
+        int good = 0, count = 0; notesMatch (*q, 0.0, good, count);
+        check (count == 4 && good == 4, "AUTO CAPTURE: playing the vocal once captured its 4 notes without pressing CAPTURE");
+        const float rms1 = storeRms (*q, 1.5, 2.4);
+        { std::lock_guard<std::mutex> l (q->sessionMutex); auto& s = q->noteHooks.session(); s.setEditedPitch (s.notes()[2].id, 69.0f); s.publish(); }
+        gToneMidi = 57.0; gToneGain = 0.2;
+        runPass (*q, ph, 3.6, nullptr, tone);    // a different take over the same time
+        size_t nAfter = 0;
+        {
+            std::lock_guard<std::mutex> l (q->sessionMutex);
+            const auto& s = q->noteHooks.session();
+            nAfter = s.notes().size();
+            int g2 = 0;
+            for (auto& n : s.notes())
+            {
+                std::printf ("  after 2nd pass: %.3f-%.3f centre %.3f\n", n.start, n.end, n.originalCentre);
+                for (int k = 0; k < 4; ++k)
+                    if (std::abs (n.start - truthStart[k]) < 0.06 && std::abs (n.originalCentre - truthMidi[k]) < 0.08) ++g2;
+            }
+            // the 4 sung notes are intact (the tone only adds where nothing was sung: after 3.49 s)
+            check (g2 == 4 && s.notes()[2].state == NoteState::Manual && std::abs (s.notes()[2].editedPitch - 69.0f) < 1e-4f
+                   && s.notes().back().start > 3.4,
+                   "AUTO CAPTURE: playing again does not overwrite captured / edited notes, only fills new time");
+        }
+        check (std::abs (storeRms (*q, 1.5, 2.4) - rms1) < 1e-6f, "AUTO CAPTURE: the stored audio of the first pass is kept");
+        // save: the audio goes to a FLAC sidecar
+        q->getStateInformation (stateA);
+        idA = q->savedAudioId();
+        check (idA.isNotEmpty() && AudioSidecar::exists (audioDir, idA), "saving the project writes the audio to " + audioDir.getFileName() + "/" + idA + ".flac");
+        const auto mtime = AudioSidecar::flacFile (audioDir, idA).getLastModificationTime();
+        juce::MemoryBlock again; q->getStateInformation (again);
+        check (q->savedAudioId() == idA && AudioSidecar::flacFile (audioDir, idA).getLastModificationTime() == mtime, "saving again without new audio keeps the same file");
+        // reload into new instances (a re-opened project, and a duplicated track)
+        auto r1 = makeProc (ph, 0, audioDir), r2 = makeProc (ph, 0, audioDir);
+        r1->setStateInformation (stateA.getData(), (int) stateA.getSize());
+        r2->setStateInformation (stateA.getData(), (int) stateA.getSize());
+        const bool loaded = waitJobs (*r1, [&] { return ! r1->isAudioLoading(); }) && waitJobs (*r2, [&] { return ! r2->isAudioLoading(); });
+        bool same = loaded;
+        std::vector<int16_t> a (48000), b (48000);
+        for (int s = 0; s < 4 && same; ++s) same = q->audioStore.readSecond (s, a.data()) && r1->audioStore.readSecond (s, b.data()) && a == b;
+        check (same && r1->savedAudioId() == idA, "re-opening the project loads the saved audio bit-exact (" + r1->noteJobStatus() + ")");
+        {
+            std::lock_guard<std::mutex> l (r1->sessionMutex);
+            check (r1->noteHooks.session().notes().size() == nAfter, "re-opened project keeps the notes");
+        }
+        // the duplicate records something new: it gets its own file, the original file stays
+        r2->noteHooks.captureArmed = true;
+        runPass (*r2, ph, 1.0, nullptr, tone);
+        r2->noteHooks.captureArmed = false;
+        juce::MemoryBlock st2; r2->getStateInformation (st2);
+        juce::MemoryBlock st1; r1->getStateInformation (st1);
+        check (r2->savedAudioId() != idA && AudioSidecar::exists (audioDir, r2->savedAudioId()) && AudioSidecar::exists (audioDir, idA) && r1->savedAudioId() == idA,
+               "duplicated track: new audio is saved to a new file (copy-on-write), the shared file is untouched");
+        // a project without saved audio file: loads, says so
+        auto r3 = makeProc (ph, 0, audioDir);
+        AudioSidecar::remove (audioDir, "missing-id");
+        juce::ValueTree vt = juce::ValueTree::fromXml (*r3->getXmlFromBinary (stateA.getData(), (int) stateA.getSize()));
+        vt.setProperty ("audioId", "missing-id", nullptr);
+        juce::MemoryBlock st3; r3->copyXmlToBinary (*vt.createXml(), st3);
+        r3->setStateInformation (st3.getData(), (int) st3.getSize());
+        waitJobs (*r3, [&] { return ! r3->isAudioLoading(); });
+        { std::lock_guard<std::mutex> l (r3->sessionMutex); check (r3->noteHooks.session().notes().size() == nAfter && r3->noteJobStatus().contains ("not found"), "missing audio file: notes still load (" + r3->noteJobStatus() + ")"); }
+    }
+
+    // ---- per-note gain / mute / formant: the engines and the preview apply them -----------------
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        auto q = makeProc (ph, mode, audioDir);
+        q->noteHooks.captureArmed = true;
+        gToneMidi = 69.0; gToneGain = 0.1;
+        runPass (*q, ph, 2.0, nullptr, tone);
+        q->noteHooks.captureArmed = false;
+        uint32_t id = 0;
+        { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) if (n.length() > 1.0) id = n.id; }
+        const double lat = q->getLatencySamples() / 48000.0;
+        auto level = [&] (std::function<void (NoteSession&)> edit, float* centroid = nullptr)
+        {
+            { std::lock_guard<std::mutex> l (q->sessionMutex); auto& s = q->noteHooks.session(); edit (s); s.publish(); }
+            juce::AudioBuffer<float> rec; runPass (*q, ph, 2.0, &rec, tone);
+            if (centroid) *centroid = spectralCentroid (rec, 0.8 + lat);
+            return rmsOf (rec.getReadPointer (0, (int) ((0.8 + lat) * 48000)), (int) (0.6 * 48000));
+        };
+        float c0 = 0, c1 = 0;
+        const float l0 = level ([&] (NoteSession& s) { s.setGainDb (id, 0.0f); }, &c0);
+        const float lm12 = level ([&] (NoteSession& s) { s.setGainDb (id, -12.0f); });
+        const float lmute = level ([&] (NoteSession& s) { s.setGainDb (id, 0.0f); s.setMuted (id, true); });
+        const float lf = level ([&] (NoteSession& s) { s.setMuted (id, false); s.setFormant (id, 5.0f); }, &c1);
+        float cg = 0;   // the global formant shift (FORMANT knob) +5 st, for comparison
+        { setParam (*q, "formantShift", 5.0f); level ([&] (NoteSession& s) { s.setFormant (id, 0.0f); }, &cg); setParam (*q, "formantShift", 0.0f); }
+        const float db12 = 20.0f * std::log10 (lm12 / l0);
+        std::printf ("note fx mode %d: 0 dB %.4f, -12 dB -> %.2f dB, mute %.6f, formant +5: centroid %.0f -> %.0f Hz (global +5: %.0f)\n", mode, l0, db12, lmute, c0, c1, cg);
+        check (id != 0 && std::abs (db12 + 12.0f) < 1.0f, "per-note gain -12 dB is heard as -12 dB (" + juce::String (mode == 0 ? "mono" : "poly") + ")");
+        check (lmute < l0 * 0.003f, "muted note is silent (" + juce::String (mode == 0 ? "mono" : "poly") + ")");
+        check (c1 > c0 * 1.03f && std::abs (c1 - cg) < 0.05f * cg && lf > l0 * 0.3f, "per-note formant +5 st = the global formant shift +5 st on that note (" + juce::String (mode == 0 ? "mono" : "poly") + ")");
+        if (mode == 0)
+        {
+            // the editor's preview applies the gain too
+            auto prev = [&] (float db)
+            {
+                { std::lock_guard<std::mutex> l (q->sessionMutex); auto& s = q->noteHooks.session(); s.setFormant (id, 0.0f); s.setGainDb (id, db); s.publish(); }
+                q->startPreview (0.3, 1.8, false);
+                ph.playing = false;
+                juce::AudioBuffer<float> rec; runPass (*q, ph, 1.5, &rec, [] (double, int) { return 0.0f; });
+                ph.playing = true;
+                q->stopPreview();
+                return rmsOf (rec.getReadPointer (0, 24000), 24000);
+            };
+            const float p0 = prev (0.0f), p6 = prev (-6.0f);
+            std::printf ("preview gain: %.4f -> %.4f (%.2f dB)\n", p0, p6, 20.0f * std::log10 (p6 / p0));
+            check (p0 > 0.01f && std::abs (20.0f * std::log10 (p6 / p0) + 6.0f) < 1.0f, "the editor's note playback applies the note gain");
+            juce::AudioBuffer<float> r; int rate = 0;
+            q->renderOffline (0.3, 1.8, r, rate);
+            const float rr = rmsOf (r.getReadPointer (0, 24000), 24000);
+            check (std::abs (20.0f * std::log10 (rr / p0) + 6.0f) < 1.0f, "offline render applies the note gain");
+        }
+    }
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -152,6 +500,7 @@ int main()
     out.createDirectory();
 
     std::unique_ptr<PolyTuneProcessor> p (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    p->audioFolder = out.getChildFile ("audio_main");   // saved audio of this test, not the user's folder
     FakePlayHead ph; p->setPlayHead (&ph);
     setParam (*p, "mode", 1); setParam (*p, "key", 0); setParam (*p, "scale", 1); setParam (*p, "retune", 0);
     p->prepareToPlay (48000.0, 512);
@@ -203,6 +552,7 @@ int main()
     // State save/load.
     juce::MemoryBlock state; p->getStateInformation (state);
     std::unique_ptr<PolyTuneProcessor> p2 (static_cast<PolyTuneProcessor*> (createPluginFilter()));
+    p2->audioFolder = p->audioFolder;
     p2->setStateInformation (state.getData(), (int) state.getSize());
     {
         std::lock_guard<std::mutex> l (p2->sessionMutex);
@@ -422,6 +772,9 @@ int main()
             check (pk <= 0.967f, "Clip Guard keeps the output peak at or below -0.3 dBFS (mode " + juce::String (mode) + ")");
         }
     }
+
+    // Note editor features (import, auto-align, auto capture, saved audio, note fx, exports).
+    noteEditorFeatureTests (check, out);
 
     // Editor screenshots.
     {
