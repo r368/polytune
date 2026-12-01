@@ -132,4 +132,35 @@ if(POLYTUNE_HOST_TEST)
     target_include_directories(PolyTuneMultiHostTest PRIVATE src src/dsp src/plugin)
     target_compile_definitions(PolyTuneMultiHostTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(PolyTuneMultiHostTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+
+    # With ARA, the plug-in's shared code needs the ARA library's plug-in side, which JUCE compiles
+    # into each plug-in format target (juce_audio_plugin_client_ARA.cpp); the tests link it themselves.
+    if(POLYTUNE_ARA)
+        foreach(t PolyTuneHostTest PolyTuneLiveHostTest PolyTuneTimelineHostTest PolyTuneMultiHostTest)
+            target_sources(${t} PRIVATE tests/host/ara_plugin_client.cpp)
+        endforeach()
+    endif()
+
+    # ARA 2: an ARA host (JUCE's ARA hosting) that loads the built VST3 as an ARA plug-in. It does not
+    # link the plug-in code (only NoteSession, to edit an archive the way a saved project carries it).
+    if(POLYTUNE_ARA)
+        juce_add_console_app(PolyTuneARAHostTest PRODUCT_NAME "PolyTuneARAHostTest")
+        target_sources(PolyTuneARAHostTest PRIVATE tests/host/ara_host_test.cpp src/notes/NoteSession.cpp)
+        target_include_directories(PolyTuneARAHostTest PRIVATE src src/dsp src/notes)
+        target_compile_definitions(PolyTuneARAHostTest PRIVATE
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1
+            JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_ARA=1
+            POLYTUNE_VST3_PATH="$<TARGET_FILE_DIR:PolyTune>/VST3/PolyTune.vst3")
+        target_link_libraries(PolyTuneARAHostTest PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_recommended_config_flags)
+        add_dependencies(PolyTuneARAHostTest PolyTune_VST3)
+
+        # ARA 2 in process: the real processor + Note Editor bound to an ARA document (clip shown,
+        # host selection, status line, editor edits -> clip).
+        juce_add_console_app(PolyTuneARAEditorTest PRODUCT_NAME "PolyTuneARAEditorTest")
+        target_sources(PolyTuneARAEditorTest PRIVATE tests/host/ara_editor_test.cpp tests/host/ara_plugin_client.cpp)
+        target_include_directories(PolyTuneARAEditorTest PRIVATE src src/dsp src/plugin)
+        target_compile_definitions(PolyTuneARAEditorTest PRIVATE
+            JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_PLUGINHOST_VST3=1 JUCE_PLUGINHOST_ARA=1)
+        target_link_libraries(PolyTuneARAEditorTest PRIVATE PolyTune juce::juce_audio_utils juce::juce_dsp juce::juce_recommended_config_flags)
+    endif()
 endif()

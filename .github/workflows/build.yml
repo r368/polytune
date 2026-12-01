@@ -38,6 +38,21 @@ jobs:
           cmake --build build-tests --config Release --parallel
           ctest --test-dir build-tests -C Release --output-on-failure
 
+      - name: Test ARA 2 (an ARA host loads the built VST3)
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          # The ARA SDK (2.2.0) was fetched by the configure step; this adds the ARA host test target.
+          cmake -B build -DPOLYTUNE_HOST_TEST=ON
+          cmake --build build --config Release --parallel --target PolyTuneARAHostTest
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --deep --sign - build/PolyTune_artefacts/Release/VST3/PolyTune.vst3
+          fi
+          T=$(find build/PolyTuneARAHostTest_artefacts -type f \( -name PolyTuneARAHostTest -o -name PolyTuneARAHostTest.exe \) | head -1)
+          ROOT="$PWD"
+          if [ "${{ runner.os }}" = "Windows" ]; then ROOT=$(cygpath -m "$PWD"); fi
+          "$T" "$ROOT/build/PolyTune_artefacts/Release/VST3/PolyTune.vst3"
+
       - name: Validate plugin like a DAW would (pluginval)
         shell: bash
         run: |
