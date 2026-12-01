@@ -2,11 +2,14 @@
 // like a host would: parameters through the APVTS, audio and MIDI through processBlock):
 //   breath / sibilant protection, octave guard, stabilizer, ultra-low-latency mode, harmonies and
 //   doubles, MIDI learn (+ state save / load), scenes via program change, key detection and the
-//   pitch heatmap. Every new parameter is shown to take effect. Writes editor screenshots to ./out.
+//   pitch heatmap, CHARACTER (voice character, lead + stack). Every new parameter is shown to take
+//   effect. Writes editor screenshots to ./out.
 #include "../../src/plugin/PluginProcessor.h"
 #include "../../src/plugin/PluginEditor.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 
 namespace {
@@ -793,6 +796,481 @@ void screenshots (const juce::File& out)
     std::printf ("\nscreenshots written to %s\n", out.getFullPathName().toRawUTF8());
 }
 
+
+//==============================================================================
+// CHARACTER (F4): default-output scenarios. They only use parameters that existed before the CHARACTER
+// feature, so the same code builds against older sources: with POLYTUNE_CHARACTER_DUMP=<dir> the test
+// writes each scenario's raw output there (and, with POLYTUNE_CHARACTER_REF=<dir>, compares it bit for bit
+// with an earlier dump). That is how the default output was checked against the build before the feature.
+struct DefaultScenario { const char* name; std::function<void (Plugin&)> setup; double seconds; bool stopped; };
+
+std::vector<DefaultScenario> defaultScenarios()
+{
+    return {
+        { "mono",      [] (Plugin& p) { p.set ("mode", 0); p.set ("key", 0); p.set ("scale", 1); p.set ("retune", 20); }, 2.6, false },
+        { "mono_fmt",  [] (Plugin& p) { p.set ("mode", 0); p.set ("formantShift", 3.0f); p.set ("transpose", -5); }, 2.0, false },
+        { "mono_live", [] (Plugin& p) { p.set ("mode", 0); p.set ("liveMode", 1); p.set ("retune", 0); }, 1.5, false },
+        { "poly",      [] (Plugin& p) { p.set ("mode", 1); p.set ("key", 2); p.set ("scale", 2); p.set ("formantShift", -2.0f); }, 2.0, false },
+        { "poly_lo",   [] (Plugin& p) { p.set ("mode", 1); p.set ("quality", 0); p.set ("transpose", 3); }, 1.5, false },
+        { "harmony",   [] (Plugin& p) { p.set ("mode", 0); p.set ("key", 0); p.set ("scale", 1); p.set ("h1Interval", 9); p.set ("h2Interval", 3);
+                                        p.set ("dblCount", 3); p.set ("stackHumanize", 60); p.set ("harmMix", 80); }, 2.6, false },
+        { "stopped",   [] (Plugin& p) { p.set ("mode", 0); p.set ("dblCount", 2); }, 1.0, true },
+    };
+}
+
+// Voice with a breath and an "s" between the notes (deterministic), slightly quieter on the right channel.
+juce::AudioBuffer<float> runDefaultScenario (const DefaultScenario& sc, bool skipCharacter = false)
+{
+    Plugin pl;
+    sc.setup (pl);
+    pl.prepare();
+    if (skipCharacter) pl.p->characterBypassForTest.store (true);
+    if (sc.stopped) pl.p->setPlayHead (nullptr);
+    const auto br = noiseBuf (0.3, 300.0, 2500.0, 0.03, 7);
+    const auto si = noiseBuf (0.25, 5000.0, 0.0, 0.02, 8);
+    const Signal a = voiceAt (57.4), b = voiceAt (61.8, 0.12);
+    const int blocks = (int) (sc.seconds * fs / kBlock);
+    juce::AudioBuffer<float> out (2, blocks * kBlock), buf (2, kBlock);
+    for (int k = 0; k < blocks; ++k)
+    {
+        pl.ph.time = k * kBlock / fs;
+        for (int i = 0; i < kBlock; ++i)
+        {
+            const double t = (k * kBlock + i) / fs;
+            float v = 0.0f;
+            if (t < 0.9) v = a (t) * (float) juce::jmin (1.0, (0.9 - t) / 0.02);
+            else if (t < 1.2) v = br[(size_t) ((t - 0.9) * fs) % br.size()];
+            else if (t < 2.0) v = b (t - 1.2) * (float) juce::jmin (1.0, (2.0 - t) / 0.02);
+            else if (t < 2.25) v = si[(size_t) ((t - 2.0) * fs) % si.size()];
+            buf.setSample (0, i, v); buf.setSample (1, i, 0.8f * v);
+        }
+        juce::MidiBuffer mb;
+        pl.p->processBlock (buf, mb);
+        for (int ch = 0; ch < 2; ++ch) out.copyFrom (ch, k * kBlock, buf, ch, 0, kBlock);
+    }
+    return out;
+}
+
+bool sameBits (const juce::AudioBuffer<float>& x, const juce::AudioBuffer<float>& y)
+{
+    if (x.getNumChannels() != y.getNumChannels() || x.getNumSamples() != y.getNumSamples()) return false;
+    for (int ch = 0; ch < x.getNumChannels(); ++ch)
+        if (std::memcmp (x.getReadPointer (ch), y.getReadPointer (ch), sizeof (float) * (size_t) x.getNumSamples()) != 0) return false;
+    return true;
+}
+
+// Writes (POLYTUNE_CHARACTER_DUMP) and / or compares (POLYTUNE_CHARACTER_REF) the default scenarios.
+int dumpOrCompareDefaults()
+{
+    const char* dump = std::getenv ("POLYTUNE_CHARACTER_DUMP");
+    const char* ref = std::getenv ("POLYTUNE_CHARACTER_REF");
+    int bad = 0;
+    for (const auto& sc : defaultScenarios())
+    {
+        const auto y = runDefaultScenario (sc);
+        juce::MemoryBlock mb;
+        for (int ch = 0; ch < 2; ++ch) mb.append (y.getReadPointer (ch), sizeof (float) * (size_t) y.getNumSamples());
+        if (dump != nullptr)
+        {
+            juce::File d (dump); d.createDirectory();
+            d.getChildFile (juce::String (sc.name) + ".f32").replaceWithData (mb.getData(), mb.getSize());
+        }
+        if (ref != nullptr)
+        {
+            juce::MemoryBlock old;
+            juce::File (ref).getChildFile (juce::String (sc.name) + ".f32").loadFileAsData (old);
+            const bool same = old == mb;
+            std::printf ("%s  default output of scenario '%s' is bit-identical to the reference dump (%d samples x 2)\n",
+                         same ? "PASS" : "FAIL", sc.name, y.getNumSamples());
+            if (! same) ++bad;
+        }
+    }
+    return bad;
+}
+
+//==============================================================================
+// CHARACTER (F4) at plugin level: the 13 parameters, what each lead control does to the output,
+// stack-only isolation, presets (+ state restore / scene recall), the default output, the CHARACTER tab.
+// Sung "ah" (formants 700 / 1220 / 2600 Hz, harmonics through three resonators), the same both channels.
+std::vector<float> vowelBuf (double sec, double midi, double peak = 0.3)
+{
+    const size_t n = (size_t) (sec * fs);
+    const double f0 = hzOf (midi);
+    std::vector<double> src (n), y (n, 0.0);
+    double ph = 0.0, prev = 0.0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double s = ph < 0.6 ? std::sin (kPi * ph / 0.6) : 0.0;
+        src[i] = s - prev; prev = s;
+        ph += f0 / fs; ph -= std::floor (ph);
+    }
+    const double F[3] { 700, 1220, 2600 }, B[3] { 110, 120, 160 }, G[3] { 1.0, 0.5, 0.25 };
+    for (int k = 0; k < 3; ++k)
+    {
+        const double rr = std::exp (-kPi * B[k] / fs), th = 2.0 * kPi * F[k] / fs;
+        const double a1 = -2.0 * rr * std::cos (th), a2 = rr * rr;
+        double y1 = 0, y2 = 0;
+        for (size_t i = 0; i < n; ++i) { const double v = src[i] - a1 * y1 - a2 * y2; y2 = y1; y1 = v; y[i] += G[k] * v; }
+    }
+    double mx = 1e-12;
+    for (double v : y) mx = juce::jmax (mx, std::abs (v));
+    std::vector<float> out (n);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const double ramp = juce::jmin (1.0, juce::jmin ((double) i, (double) (n - 1 - i)) / (0.02 * fs));
+        out[i] = (float) (peak * ramp * y[i] / mx);
+    }
+    return out;
+}
+Signal fromBuf (std::shared_ptr<const std::vector<float>> b)
+{
+    return [b] (double t) { const size_t i = (size_t) (t * fs); return i < b->size() ? (*b)[i] : 0.0f; };
+}
+
+// Harmonic amplitudes (dB) of the mid signal over [t0, t0 + 0.68 s), at multiples of f0Hz up to fMax.
+struct Harm { std::vector<double> f, d; };
+Harm harmonics (const juce::AudioBuffer<float>& y, double t0, double f0Hz, double fMax = 6000.0)
+{
+    const auto sp = spectrum (y, -1, t0);
+    Harm h;
+    for (int k = 1; k * f0Hz < fMax; ++k)
+    {
+        const int c = (int) std::lround (k * f0Hz / kBinHz);
+        double m = 0;
+        for (int q = c - 3; q <= c + 3; ++q) m = juce::jmax (m, (double) sp[(size_t) q]);
+        h.f.push_back (k * f0Hz); h.d.push_back (20.0 * std::log10 (m + 1e-12));
+    }
+    return h;
+}
+double harmAt (const Harm& h, double f)
+{
+    if (f <= h.f.front()) return h.d.front();
+    for (size_t i = 0; i + 1 < h.f.size(); ++i)
+        if (f < h.f[i + 1]) return h.d[i] + (h.d[i + 1] - h.d[i]) * (f - h.f[i]) / (h.f[i + 1] - h.f[i]);
+    return h.d.back();
+}
+// The envelope shift (semitones) that maps ref's harmonic envelope best onto y's (least squares over
+// 300 Hz .. 4 kHz, level offset removed).
+double envelopeShift (const Harm& ref, const Harm& y)
+{
+    double best = 0, bestErr = 1e30;
+    for (int si = -200; si <= 200; ++si)
+    {
+        const double s = 0.05 * si, r = std::pow (2.0, s / 12.0);
+        std::vector<double> d;
+        for (int i = 0; i < 120; ++i)
+        {
+            const double f = 300.0 * std::pow (4000.0 / 300.0, i / 119.0);
+            if (f / r < ref.f.front()) continue;
+            d.push_back (harmAt (y, f) - harmAt (ref, f / r));
+        }
+        if (d.size() < 20) continue;
+        double m = 0; for (double q : d) m += q; m /= (double) d.size();
+        double e = 0; for (double q : d) e += (q - m) * (q - m);
+        if (e < bestErr) { bestErr = e; best = s; }
+    }
+    return best;
+}
+
+void testCharacter()
+{
+    std::printf ("\n=== CHARACTER (voice character) ===\n");
+    // ---- parameters ----
+    {
+        Plugin pl;
+        struct Def { const char* id; float def, lo, hi; };
+        const Def defs[] { { "chrPreset", 0, 0, 8 }, { "chrGender", 0, -100, 100 }, { "chrBright", 0, -100, 100 }, { "chrBreath", 0, 0, 100 },
+                           { "chrGrit", 0, 0, 100 }, { "chrNasal", 0, 0, 100 },
+                           { "stkPreset", 0, 0, 8 }, { "stkGender", 0, -100, 100 }, { "stkBright", 0, -100, 100 }, { "stkBreath", 0, 0, 100 },
+                           { "stkGrit", 0, 0, 100 }, { "stkNasal", 0, 0, 100 }, { "stkWidth", 100, 0, 200 } };
+        bool ok = true;
+        for (const auto& d : defs)
+        {
+            auto* prm = pl.p->apvts.getParameter (d.id);
+            const auto r = pl.p->apvts.getParameterRange (d.id);
+            const bool good = prm != nullptr && prm->isAutomatable() && std::abs (pl.get (d.id) - d.def) < 1e-4f
+                              && std::abs (r.start - d.lo) < 1e-4f && std::abs (r.end - d.hi) < 1e-4f;
+            if (! good) std::printf ("  bad parameter %s\n", d.id);
+            ok = ok && good;
+        }
+        check (ok, "13 CHARACTER parameters exist, are automatable, with the documented defaults and ranges");
+        const auto& ps = pl.p->getParameters();
+        const int first = paramIndex (*pl.p, "chrPreset");
+        check (first == ps.size() - 13 && paramIndex (*pl.p, "stkWidth") == ps.size() - 1,
+               "they are the last 13 parameters (existing automation indices unchanged)");
+        auto* pc = dynamic_cast<juce::AudioParameterChoice*> (pl.p->apvts.getParameter ("chrPreset"));
+        check (pc != nullptr && pc->choices.joinIntoString (",") == "Off,Natural,Deeper,Younger,Airy,Gritty,Child,Giant,Robot",
+               "preset choices: Off, Natural, Deeper, Younger, Airy, Gritty, Child, Giant, Robot");
+    }
+
+    // ---- default output: bit-identical with and without the CHARACTER code paths ----
+    {
+        bool same = true;
+        for (const auto& sc : defaultScenarios())
+        {
+            const bool s = sameBits (runDefaultScenario (sc, false), runDefaultScenario (sc, true));
+            if (! s) std::printf ("  scenario %s differs\n", sc.name);
+            same = same && s;
+        }
+        check (same, "defaults: the output is bit-identical to the output with every CHARACTER code path skipped "
+                     "(7 scenarios: mono, formant + transpose, low latency, poly, poly low latency, harmonies + doubles, stopped)");
+        std::printf ("  (against the build before the feature: POLYTUNE_CHARACTER_REF=<dump dir> PolyTuneLiveHostTest)\n");
+    }
+
+    // ---- lead controls at plugin level (Mono, Chromatic, a note on pitch: the tuner leaves it alone) ----
+    const double midi = 48.0, f0 = hzOf (midi);
+    auto vow = std::make_shared<const std::vector<float>> (vowelBuf (2.4, midi));
+    struct Render { juce::AudioBuffer<float> y; double L; };
+    auto render = [&] (const std::function<void (Plugin&)>& setup, const Signal& sig, double sec)
+    {
+        Plugin pl;
+        pl.set ("mode", 0); pl.set ("key", 0); pl.set ("scale", 0); pl.set ("retune", 0);
+        setup (pl);
+        pl.prepare();
+        auto y = run (pl, sec, sig);
+        return Render { y, pl.p->getLatencySamples() / fs };
+    };
+    const double t0 = 1.0;
+    const auto ref = render ([] (Plugin&) {}, fromBuf (vow), 2.4);
+    const auto hRef = harmonics (ref.y, t0, f0);
+    {
+        for (float g : { 100.0f, -100.0f, 50.0f })
+        {
+            const auto y = render ([g] (Plugin& p) { p.set ("chrGender", g); }, fromBuf (vow), 2.4);
+            const double s = envelopeShift (hRef, harmonics (y.y, t0, f0));
+            const double want = polytune::CharacterSettings::genderToSemis (g);
+            const double pitch = peakMidi (spectrum (y.y, -1, t0), midi);
+            std::printf ("  Gender %+4.0f: formant envelope moved %+.2f st (want %+.1f), pitch %.3f (input %.0f)\n", g, s, want, pitch, midi);
+            check (std::abs (s - want) < 0.75 && std::abs (pitch - midi) < 0.03,
+                   "Gender " + juce::String ((int) g) + " moves the formants by " + juce::String (want, 1) + " st, the pitch stays");
+        }
+    }
+    {
+        const auto y = render ([] (Plugin& p) { p.set ("chrBright", 100); }, fromBuf (vow), 2.4);
+        const auto h = harmonics (y.y, t0, f0);
+        double sx = 0, sy = 0, sxx = 0, sxy = 0; int n = 0;
+        double at1k = 0;
+        for (size_t k = 0; k < h.f.size(); ++k)
+        {
+            if (h.f[k] < 200.0 || h.f[k] > 5000.0) continue;
+            const double x = std::log2 (h.f[k] / 1000.0), d = h.d[k] - hRef.d[k];
+            sx += x; sy += d; sxx += x * x; sxy += x * d; ++n;
+            if (std::abs (h.f[k] - 1000.0) < f0 / 2) at1k = d;
+        }
+        const double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+        std::printf ("  Brightness 100: tilt %+.2f dB/oct over 200 Hz..5 kHz, %+.2f dB at 1 kHz\n", slope, at1k);
+        check (std::abs (slope - 3.0) < 0.4 && std::abs (at1k) < 0.6, "Brightness 100 tilts the lead by +3 dB/octave around 1 kHz");
+    }
+    {
+        const auto y = render ([] (Plugin& p) { p.set ("chrNasal", 100); }, fromBuf (vow), 2.4);
+        const auto h = harmonics (y.y, t0, f0);
+        auto gainNear = [&] (double f) { size_t b = 0; for (size_t k = 0; k < h.f.size(); ++k) if (std::abs (h.f[k] - f) < std::abs (h.f[b] - f)) b = k; return h.d[b] - hRef.d[b]; };
+        const double g1k = gainNear (1000.0), g200 = gainNear (200.0), g5k = gainNear (5000.0);
+        std::printf ("  Nasal 100: %+.1f dB near 1 kHz, %+.1f dB at 200 Hz, %+.1f dB at 5 kHz\n", g1k, g200, g5k);
+        check (g1k > 10.0 && std::abs (g200) < 1.5 && std::abs (g5k) < 1.5, "Throat / Nasal 100 raises the lead near 1 kHz (+10..12 dB), not elsewhere");
+    }
+    {
+        const auto y = render ([] (Plugin& p) { p.set ("chrGrit", 100); }, fromBuf (vow), 2.4);
+        const auto s0 = spectrum (ref.y, -1, t0), s1 = spectrum (y.y, -1, t0);
+        const double sub0 = bandDb (s0, midi - 12.0) - bandDb (s0, midi), sub1 = bandDb (s1, midi - 12.0) - bandDb (s1, midi);
+        std::printf ("  Grit 100: energy at f0/2 %.1f dB re f0 (off: %.1f dB)\n", sub1, sub0);
+        check (sub1 > -14.0 && sub1 - sub0 > 30.0, "Grit 100 adds the subharmonic at f0 / 2 on the lead");
+    }
+    {
+        // vowel | breath | vowel: Breathiness adds noise between the harmonics on the vowel; the breath
+        // (classified as breath by the engine) comes out bit for bit as without Breathiness
+        const auto br = noiseBuf (0.6, 300.0, 2500.0, 0.03, 11);
+        auto scene = std::make_shared<std::vector<float>> (*vow);
+        for (size_t i = 0; i < br.size(); ++i) (*scene)[(size_t) (1.7 * fs) + i] = br[i];
+        for (size_t i = (size_t) (1.68 * fs); i < (size_t) (1.7 * fs); ++i) (*scene)[i] *= (float) (((double) (size_t) (1.7 * fs) - i) / (0.02 * fs));
+        scene->resize ((size_t) (2.4 * fs), 0.0f);
+        const auto a = render ([] (Plugin&) {}, fromBuf (scene), 2.4);
+        const auto b = render ([] (Plugin& p) { p.set ("chrBreath", 100); }, fromBuf (scene), 2.4);
+        auto between = [&] (const juce::AudioBuffer<float>& y)
+        {
+            const auto sp = spectrum (y, -1, 0.6);
+            double e = 0;
+            for (int k = (int) (1000.0 / f0); k * f0 < 5000.0; ++k)
+            {
+                const int c = (int) std::lround ((k + 0.5) * f0 / kBinHz);
+                for (int q = c - 4; q <= c + 4; ++q) e += (double) sp[(size_t) q] * sp[(size_t) q];
+            }
+            return 10.0 * std::log10 (e + 1e-20);
+        };
+        const double up = between (b.y) - between (a.y);
+        const int s0 = (int) ((1.85 + a.L) * fs), s1 = (int) ((2.25 + a.L) * fs);
+        float maxDiff = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = s0; i < s1; ++i) maxDiff = juce::jmax (maxDiff, std::abs (a.y.getSample (ch, i) - b.y.getSample (ch, i)));
+        std::printf ("  Breathiness 100: noise between the harmonics (1..5 kHz) on the vowel %+.1f dB; on the breath: max |difference| %g\n", up, (double) maxDiff);
+        check (up > 10.0, "Breathiness 100 adds aspiration noise on the sung vowel");
+        check (maxDiff == 0.0f, "Breathiness leaves the breath (engine voicing: not voiced) untouched, bit for bit");
+    }
+
+    // ---- RENDER / export (offline) applies the lead character as playback does ----
+    {
+        auto offline = [&] (float nasal, float mix)
+        {
+            Plugin pl;
+            pl.set ("mode", 0); pl.set ("key", 0); pl.set ("scale", 0); pl.set ("retune", 0);
+            pl.set ("chrNasal", nasal); pl.set ("mix", mix);
+            pl.prepare();
+            pl.p->audioStore.writeOffline (0.0, vow->data(), (int) vow->size());
+            juce::AudioBuffer<float> r; int rate = 0;
+            pl.p->renderOffline (0.2, 2.2, r, rate);
+            juce::AudioBuffer<float> st (2, r.getNumSamples());
+            st.copyFrom (0, 0, r, 0, 0, r.getNumSamples()); st.copyFrom (1, 0, r, 0, 0, r.getNumSamples());
+            return st;
+        };
+        auto gain1k = [&] (const juce::AudioBuffer<float>& y, const juce::AudioBuffer<float>& base)
+        {
+            const auto a = harmonics (y, 0.8, f0), b = harmonics (base, 0.8, f0);
+            size_t k = 0; for (size_t q = 0; q < a.f.size(); ++q) if (std::abs (a.f[q] - 1000.0) < std::abs (a.f[k] - 1000.0)) k = q;
+            return a.d[k] - b.d[k];
+        };
+        const auto r0 = offline (0, 100), r1 = offline (100, 100), r2 = offline (100, 50), r3 = offline (0, 50);
+        const double g100 = gain1k (r1, r0), g50 = gain1k (r2, r3);
+        std::printf ("  RENDER with Nasal 100: %+.1f dB near 1 kHz (Mix 50 %%: %+.1f dB)\n", g100, g50);
+        check (g100 > 10.0 && g50 > 10.0, "RENDER / export applies the lead character (also to the dry part at Mix < 100 %, like playback)");
+    }
+
+    // ---- stack controls change only the harmonies / doubles, lead controls only the lead ----
+    {
+        auto stackOn = [] (Plugin& p) { p.set ("stkGender", -100); p.set ("stkBright", 80); p.set ("stkBreath", 100); p.set ("stkGrit", 100);
+                                        p.set ("stkNasal", 100); p.set ("stkWidth", 200); };
+        auto leadOn = [] (Plugin& p) { p.set ("chrGender", 100); p.set ("chrBright", -80); p.set ("chrBreath", 100); p.set ("chrGrit", 100); p.set ("chrNasal", 100); };
+        auto stackScene = [] (Plugin& p) { p.set ("h1Interval", 9); p.set ("dblCount", 2); };
+        auto mk = [&] (bool st, bool ld, float leadDb, float hmix)
+        {
+            return render ([=] (Plugin& p) { stackScene (p); p.set ("clipGuard", 0); if (st) stackOn (p); if (ld) leadOn (p); p.set ("leadLevel", leadDb); p.set ("harmMix", hmix); },
+                           fromBuf (vow), 2.0).y;
+        };
+        // part of a mix = mix - (the same with that part muted)
+        auto diffDb = [] (const juce::AudioBuffer<float>& x, const juce::AudioBuffer<float>& y, const juce::AudioBuffer<float>& base)
+        {
+            double e = 0, r = 0;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = (int) (0.5 * fs); i < x.getNumSamples(); ++i)
+                {
+                    const double d = (double) x.getSample (ch, i) - y.getSample (ch, i);
+                    e += d * d; r += (double) base.getSample (ch, i) * base.getSample (ch, i);
+                }
+            return 10.0 * std::log10 (e / (r + 1e-30) + 1e-30);
+        };
+        const auto full0 = mk (false, false, 0, 100), fullS = mk (true, false, 0, 100), fullL = mk (false, true, 0, 100);
+        const auto harm0 = mk (false, false, -60, 100), harmS = mk (true, false, -60, 100), harmL = mk (false, true, -60, 100);   // Lead Level -60 dB = muted
+        const auto lead0 = mk (false, false, 0, 0), leadS = mk (true, false, 0, 0), leadL = mk (false, true, 0, 0);           // Harmony Mix 0 = no stack
+        // lead part = full - harmony part
+        juce::AudioBuffer<float> lp0 (full0), lpS (fullS);
+        for (int ch = 0; ch < 2; ++ch) { lp0.addFrom (ch, 0, harm0, ch, 0, harm0.getNumSamples(), -1.0f); lpS.addFrom (ch, 0, harmS, ch, 0, harmS.getNumSamples(), -1.0f); }
+        const double stackOnHarm = diffDb (harmS, harm0, harm0), stackOnLead = diffDb (lpS, lp0, lp0), stackOnLeadOnly = diffDb (leadS, lead0, lead0);
+        std::printf ("  Stack controls: harmony part changes by %.1f dB re itself; lead part %.1f dB; lead alone %.1f dB\n",
+                     stackOnHarm, stackOnLead, stackOnLeadOnly);
+        check (stackOnHarm > -10.0 && stackOnLead < -100.0 && sameBits (leadS, lead0),
+               "Stack controls change the harmonies / doubles only (the lead in the same mix is unchanged)");
+        // harmony part = full - lead part (Harmony Mix 0)
+        juce::AudioBuffer<float> hp0 (full0), hpL (fullL);
+        for (int ch = 0; ch < 2; ++ch) { hp0.addFrom (ch, 0, lead0, ch, 0, lead0.getNumSamples(), -1.0f); hpL.addFrom (ch, 0, leadL, ch, 0, leadL.getNumSamples(), -1.0f); }
+        const double leadOnLead = diffDb (leadL, lead0, lead0), leadOnHarm = diffDb (hpL, hp0, hp0);
+        std::printf ("  Lead controls: lead changes by %.1f dB re itself; harmony part %.1f dB; harmonies alone identical: %s\n",
+                     leadOnLead, leadOnHarm, sameBits (harmL, harm0) ? "yes" : "no");
+        check (leadOnLead > -10.0 && leadOnHarm < -100.0 && sameBits (harmL, harm0),
+               "Lead controls change the lead only (the harmonies / doubles in the same mix are unchanged)");
+        // Stack Width: side of the harmony part
+        const auto harmW0 = mk (false, false, -60, 100);
+        const auto harmW = render ([&] (Plugin& p) { stackScene (p); p.set ("clipGuard", 0); p.set ("leadLevel", -60); p.set ("stkWidth", 0); }, fromBuf (vow), 2.0).y;
+        auto sideDb = [] (const juce::AudioBuffer<float>& y)
+        {
+            double s = 0;
+            for (int i = (int) (0.5 * fs); i < y.getNumSamples(); ++i) { const double d = 0.5 * (y.getSample (0, i) - y.getSample (1, i)); s += d * d; }
+            return 10.0 * std::log10 (s + 1e-30);
+        };
+        std::printf ("  Stack Width 0 %%: side of the stack %.1f dB (100 %%: %.1f dB)\n", sideDb (harmW), sideDb (harmW0));
+        check (sideDb (harmW) < sideDb (harmW0) - 60.0, "Stack Width 0 % makes the stack mono");
+    }
+
+    // ---- presets ----
+    {
+        Plugin pl;
+        pl.prepare();
+        auto& p = *pl.p;
+        const auto& t = polytune::characterPresets();
+        auto matches = [&] (bool stack, int idx)
+        {
+            const auto c = p.characterSettings (stack);
+            const auto& pr = t[(size_t) idx];
+            return std::abs (c.gender - pr.gender) < 0.05f && std::abs (c.brightness - pr.brightness) < 0.05f
+                && std::abs (c.breath - pr.breath) < 0.05f && std::abs (c.grit - pr.grit) < 0.05f
+                && std::abs (c.nasal - pr.nasal) < 0.05f && (! stack || std::abs (c.width - pr.width) < 0.05f);
+        };
+        bool all = true;
+        for (int i = 1; i < (int) t.size(); ++i)
+        {
+            pl.set ("chrPreset", (float) i); pl.set ("stkPreset", (float) ((i % 8) + 1));
+            p.pollCharacterPresets();   // what the processor's 30 Hz timer does
+            all = all && matches (false, i) && matches (true, (i % 8) + 1);
+        }
+        check (all, "choosing each preset sets the lead / stack knobs to its values (gender, brightness, breath, grit, nasal, width)");
+        pl.set ("chrPreset", 2); pl.set ("stkPreset", 7); p.pollCharacterPresets();   // Deeper / Giant
+        std::printf ("  Deeper: gender %.0f bright %.0f breath %.0f grit %.0f;  Giant (stack): gender %.0f width %.0f\n",
+                     pl.get ("chrGender"), pl.get ("chrBright"), pl.get ("chrBreath"), pl.get ("chrGrit"), pl.get ("stkGender"), pl.get ("stkWidth"));
+        check (pl.get ("chrGender") < -40.0f && pl.get ("stkGender") < -80.0f && pl.get ("stkWidth") > 130.0f,
+               "Deeper lowers the lead's formants; Giant (stack) lowers them further and widens the stack");
+        // an edited preset survives save / load and scene recall (the preset is not re-applied over it)
+        pl.set ("chrGender", 12.5f);
+        juce::MemoryBlock st;
+        p.getStateInformation (st);
+        Plugin pl2;
+        pl2.prepare();
+        pl2.p->setStateInformation (st.getData(), (int) st.getSize());
+        pl2.p->pollCharacterPresets();
+        check (std::abs (pl2.get ("chrGender") - 12.5f) < 0.05f && (int) pl2.get ("chrPreset") == 2,
+               "a project with an edited preset loads with its edited knob values (preset choice kept)");
+        p.saveScene (0);
+        pl.set ("chrPreset", 0); p.pollCharacterPresets();
+        check (std::abs (pl.get ("chrGender")) < 0.05f, "preset Off resets the lead knobs");
+        p.recallScene (0);
+        p.pollCharacterPresets();
+        check (std::abs (pl.get ("chrGender") - 12.5f) < 0.05f && (int) pl.get ("chrPreset") == 2,
+               "recalling a scene restores its edited knob values, not the preset's");
+
+        // ---- the CHARACTER tab ----
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditor());
+        auto* pe = dynamic_cast<PolyTuneEditor*> (ed.get());
+        ed->setSize (1120, 760);
+        clickTab (*ed, "CHARACTER");
+        auto& panel = pe->characterPage();
+        panel.refresh();
+        check (panel.isVisible() && panel.getWidth() > 1000 && panel.getHeight() > 550, "the CHARACTER tab shows the character page");
+        int learnSliders = 0;
+        for (auto* k : panel.knobs())
+            if (k->slider.isVisible() && k->slider.getWidth() > 40 && k->slider.getHeight() > 40 && p.apvts.getParameter (k->slider.learnParamId()) != nullptr)
+                ++learnSliders;
+        check (learnSliders == 11, "11 knobs (5 lead + 6 stack), each bound to its parameter and MIDI-learnable");
+        check (panel.editedText (false) == "(edited)" && panel.editedText (true).isEmpty(),
+               "\"(edited)\" shows when the knobs differ from the chosen preset");
+    }
+}
+
+void characterScreenshots (const juce::File& out)
+{
+    Plugin pl;
+    pl.set ("mode", 0); pl.set ("h1Interval", 9); pl.set ("dblCount", 2);
+    pl.set ("chrPreset", 2); pl.set ("stkPreset", 7);
+    pl.prepare();
+    pl.p->pollCharacterPresets();
+    pl.set ("stkBreath", 30.0f);   // edited
+    std::unique_ptr<juce::AudioProcessorEditor> ed (pl.p->createEditor());
+    auto* pe = dynamic_cast<PolyTuneEditor*> (ed.get());
+    ed->setSize (1120, 760);
+    clickTab (*ed, "CHARACTER");
+    pe->characterPage().refresh();
+    snapshot (*ed, out.getChildFile ("live_character.png"));
+    ed->setSize (1080, 680);
+    pe->characterPage().refresh();
+    snapshot (*ed, out.getChildFile ("live_character_min.png"));
+}
+
 } // namespace
 
 int main()
@@ -800,6 +1278,8 @@ int main()
     juce::ScopedJuceInitialiser_GUI gui;
     const juce::File out = juce::File::getCurrentWorkingDirectory().getChildFile ("out");
     out.createDirectory();
+    if (std::getenv ("POLYTUNE_CHARACTER_DUMP") != nullptr || std::getenv ("POLYTUNE_CHARACTER_REF") != nullptr)
+        return dumpOrCompareDefaults() == 0 ? 0 : 1;   // CHARACTER: cross-version default-output check only
 
     testParameters();
     testBreath();
@@ -810,6 +1290,8 @@ int main()
     testMidiLearnAndScenes();
     testKeyDetection (out);
     screenshots (out);
+    testCharacter();
+    characterScreenshots (out);
 
     std::printf ("\n%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);
     return failures == 0 ? 0 : 1;
