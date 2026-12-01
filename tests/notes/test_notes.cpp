@@ -1,7 +1,10 @@
 // Tests for the manual note editor core (src/notes). Build: ./build.sh (normal + TSan).
 #include "../../src/notes/NoteHooks.h"
+#include "../../src/notes/EditHistory.h"
+#include "../../src/notes/NoteTools.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -410,7 +413,10 @@ static bool sameNotes (const NoteSession& a, const NoteSession& b)
             || x.editedPitch != y.editedPitch || x.modScale != y.modScale || x.driftScale != y.driftScale || x.state != y.state
             || x.stableStart != y.stableStart || x.stableEnd != y.stableEnd || x.vibratoDepthCents != y.vibratoDepthCents
             || x.vibratoRateHz != y.vibratoRateHz || x.peakAmp != y.peakAmp
-            || x.curve.size() != y.curve.size() || x.drift.size() != y.drift.size()) return false;
+            || x.curve.size() != y.curve.size() || x.drift.size() != y.drift.size()
+            || x.fx != y.fx || x.drawn.size() != y.drawn.size()) return false;
+        for (size_t k = 0; k < x.drawn.size(); ++k)
+            if (x.drawn[k].time != y.drawn[k].time || x.drawn[k].midi != y.drawn[k].midi) return false;
         for (size_t k = 0; k < x.curve.size(); ++k)
             if (x.curve[k].time != y.curve[k].time || x.curve[k].midi != y.curve[k].midi || x.curve[k].amp != y.curve[k].amp) return false;
         for (size_t k = 0; k < x.drift.size(); ++k)
@@ -1091,7 +1097,7 @@ static void testV1Load()
     CHECK (t.notes().size() == 8 && t.notes()[2].modScale == 0.75f && t.notes()[5].driftScale == 0.0f && ! t.notes()[0].drift.empty(), "v1 field mapping");
     const std::string v2 = t.serialize();
     NoteSession u;
-    CHECK (v2[4] == 3 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v3 (current version)");
+    CHECK (v2[4] == 4 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v4 (current version)");
     std::printf ("  v1 %zu bytes -> v2 %zu bytes (adds stable range, drift curve, vibrato, amplitudes)\n", v1.size(), v2.size());
 }
 
@@ -1330,17 +1336,22 @@ static void testDetailSerialize()
     s.setEditedPitch (s.notes()[1].id, 64.0f);
     const std::string a = s.serialize();
     NoteSession t;
-    CHECK (a[4] == 3 && t.deserialize (a) && t.detail() == 0.8f && sameNotes (s, t) && t.serialize() == a, "v3 round trip keeps frames, notes and detail");
+    CHECK (a[4] == 4 && t.deserialize (a) && t.detail() == 0.8f && sameNotes (s, t) && t.serialize() == a, "v4 round trip keeps frames, notes and detail");
     // the loaded session re-segments from its own frames
     NoteSession u = t;
     u.setDetail (0.5f); t.setDetail (0.5f); s.setDetail (0.5f);
     CHECK (sameNotes (s, t), "re-segmenting the loaded session gives the same notes");
     // v2 data (no detail) still loads, with the default detail
-    std::string v2 = a.substr (0, a.size() - 4); v2[4] = 2;
+    // (v4 appends: var nFx = 0, var nCoverage = 0 here -> 2 bytes)
+    std::string v3 = a.substr (0, a.size() - 2); v3[4] = 3;
+    NoteSession v3s, aRef;
+    aRef.deserialize (a);
+    CHECK (v3s.deserialize (v3) && v3s.detail() == 0.8f && sameNotes (v3s, aRef), "v3 data (no tool edits) still loads");
+    std::string v2 = v3.substr (0, v3.size() - 4); v2[4] = 2;
     NoteSession w, ref;
     ref.deserialize (a);
     CHECK (w.deserialize (v2) && w.detail() == 0.5f && sameNotes (w, ref), "v2 data (no detail) loads with the default detail, notes as stored");
-    std::string bad = a; bad.back() = (char) 0x7f;   // detail out of range / NaN
+    std::string bad = a; bad[bad.size() - 3] = (char) 0x7f;   // detail out of range / NaN
     NoteSession x;
     CHECK (! x.deserialize (bad), "bad detail rejected");
     std::printf ("  %zu frames + %zu notes -> %zu bytes\n", s.frames().size(), s.notes().size(), a.size());
@@ -1598,6 +1609,423 @@ static void testSpeed()
     CHECK (best < 500, "fast lookup");
 }
 
+// ===========================================================================================
+//  Tool edits (amplitude, fades, formant, transition, tilt, vibrato, draw, octave), leveling,
+//  undo/redo, AUTO CAPTURE, shifting / importing, off-pitch, phrases, MIDI export
+// ===========================================================================================
+static Note plainCopy (const Note& n) { Note c = n; c.fx = NoteFx {}; c.fx.octave = n.fx.octave; c.drawn.clear(); return c; }
+
+static void testLevelEditsTable()
+{
+    std::printf ("[tool edits: amplitude / mute / fades / formant via noteExtras]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    const Note n2 = s.notes()[2], n5 = s.notes()[5];
+    const double mid = 0.5 * (n2.start + n2.end);
+    float f = 9, g = 9, tg = 0;
+    CHECK (! h.noteExtras (mid, n2.originalCentre, f, g), "no edits -> no extras");
+    s.setGainDb (n2.id, -6.0f); h.pump();
+    CHECK (h.noteExtras (mid, n2.originalCentre + 0.2f, f, g) && f == 0.0f && std::fabs (g - std::pow (10.0f, -0.3f)) < 1e-6f,
+           "gain -6 dB on an auto note (%.4f)", g);
+    CHECK (! h.overrideTarget (mid, n2.originalCentre, tg) && s.findNote (n2.id)->state == NoteState::Auto, "a level edit keeps the note auto-tuned");
+    CHECK (! h.noteExtras (mid, n2.originalCentre + 3.0f, f, g), "another pitch at that time does not get the note's gain");
+    CHECK (h.noteExtras (mid, NAN, f, g) && std::fabs (g - std::pow (10.0f, -0.3f)) < 1e-6f, "unvoiced input inside the note gets its gain");
+    s.setFormant (n2.id, 3.0f); h.pump();
+    CHECK (h.noteExtras (mid, n2.originalCentre, f, g) && f == 3.0f, "formant +3 st");
+    s.setFades (n2.id, 0.1f, 0.2f); h.pump();
+    CHECK (h.noteExtras (n2.start + 0.05, n2.originalCentre, f, g) && std::fabs (g - std::pow (10.0f, -0.3f) * (float) std::sin (kPi / 4)) < 1e-5f,
+           "fade-in: equal power half way (%.4f)", g);
+    CHECK (h.noteExtras (n2.end - 0.05, n2.originalCentre, f, g) && std::fabs (g - std::pow (10.0f, -0.3f) * (float) std::sin (kPi / 2 * 0.25)) < 1e-5f,
+           "fade-out (%.4f)", g);
+    s.setFades (n2.id, 10.0f, -1.0f);
+    CHECK (std::fabs (s.findNote (n2.id)->fx.fadeIn - 0.5f * (float) n2.length()) < 1e-6f && s.findNote (n2.id)->fx.fadeOut == 0.0f, "fades clamped to half the note");
+    s.setFades (n2.id, 0.0f, 0.0f);
+    s.setMuted (n2.id, true); h.pump();
+    CHECK (h.noteExtras (mid, n2.originalCentre, f, g) && g == 0.0f, "muted -> gain 0");
+    CHECK (h.overrideOnly().noteExtras (mid, n2.originalCentre, f, g) && g == 0.0f, "overrideOnly() forwards noteExtras (preview path)");
+    h.overridesEnabled = false;
+    CHECK (! h.noteExtras (mid, n2.originalCentre, f, g), "EDITS OFF disables extras");
+    h.overridesEnabled = true;
+    CHECK (s.setGainDb (n5.id, 100.0f) && s.findNote (n5.id)->fx.gainDb == 24.0f && ! s.setGainDb (n5.id, NAN) && ! s.setGainDb (99999, 0.0f), "gain clamp / invalid");
+    s.resetNote (n2.id); h.pump();
+    CHECK (s.findNote (n2.id)->fx.isDefault() && ! h.noteExtras (mid, n2.originalCentre, f, g), "RESET clears tool edits");
+    // audio thread: no allocation
+    s.setGainDb (n2.id, -3.0f); h.pump();
+    const long before = gAudioAllocs.load();
+    tlAudio = true;
+    float acc = 0;
+    for (int i = 0; i < 1000; ++i) { h.noteExtras (T0 + i * 0.0037, 62.0f, f, g); h.noteExtras (T0 + i * 0.0037, NAN, f, g); acc += g; }
+    tlAudio = false;
+    CHECK (gAudioAllocs.load() == before, "noteExtras allocates nothing (%f)", acc);
+}
+
+static void testPitchTools()
+{
+    std::printf ("[tool edits: transition / tilt / vibrato / draw]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    const uint32_t id1 = s.notes()[1].id, id4 = s.notes()[4].id;
+    s.setEditedPitch (id1, 63.0f); h.pump();
+    Note n1 = *s.findNote (id1);
+    const float d = n1.originalCentre + 0.1f;
+    auto plain = [&] (double t) { return plainCopy (*s.findNote (id1)).mapPitch (t, d); };
+    float tg = 0;
+    // transition in over 100 ms
+    CHECK (s.setTransition (id1, 0.1f, 0.0f, 0.0f), "set transition");
+    CHECK (s.findNote (id4)->state == NoteState::Auto, "other notes untouched");
+    h.pump();
+    const double tA = n1.start + 0.05;
+    CHECK (h.overrideTarget (tA, d, tg) && std::fabs (tg - (d + 0.5f * (plain (tA) - d))) < 1e-5f, "S-curve transition: half way at 50%% (%.4f vs %.4f)", tg, plain (tA));
+    CHECK (h.overrideTarget (n1.start + 0.0001, d, tg) && std::fabs (tg - d) < 0.01f, "starts at the sung pitch");
+    CHECK (h.overrideTarget (n1.start + 0.15, d, tg) && std::fabs (tg - plain (n1.start + 0.15)) < 1e-5f, "reaches the edit after the transition");
+    s.setTransition (id1, 0.1f, 0.0f, 1.0f); h.pump();
+    CHECK (h.overrideTarget (tA, d, tg) && std::fabs (tg - (d + 0.875f * (plain (tA) - d))) < 1e-5f, "steep shape: 87.5%% at half time");
+    s.setTransition (id1, 0.0f, 0.08f, 0.0f); h.pump();
+    CHECK (h.overrideTarget (n1.end - 0.04, d, tg) && std::fabs (tg - (d + 0.5f * (plain (n1.end - 0.04) - d))) < 1e-5f, "transition out");
+    s.setTransition (id1, 0.0f, 0.0f, 0.0f);
+    // tilt 2 st/s around the middle
+    const double mid = 0.5 * (n1.start + n1.end);
+    s.setTilt (id1, 2.0f, mid); h.pump();
+    CHECK (h.overrideTarget (mid + 0.1, d, tg) && std::fabs (tg - (plain (mid + 0.1) + 0.2f)) < 1e-5f
+           && h.overrideTarget (mid, d, tg) && std::fabs (tg - plain (mid)) < 1e-5f, "tilt: +0.2 st 100 ms after the anchor, 0 at it");
+    s.setTilt (id1, 0.0f, mid);
+    // added vibrato 50 cents @ 5 Hz
+    s.setVibrato (id1, 1.0f, 50.0f, 5.0f); h.pump();
+    {
+        const double t = n1.start + 0.175;
+        const float want = plain (t) + 0.5f * (float) std::sin (2.0 * kPi * 5.0 * 0.175);
+        CHECK (h.overrideTarget (t, d, tg) && std::fabs (tg - want) < 1e-4f, "added vibrato (%.4f vs %.4f)", tg, want);
+    }
+    s.setVibrato (id1, 1.0f, 0.0f, 5.5f);
+    // natural vibrato rate x0.5 on the wide-vibrato note
+    s.setVibrato (id4, 0.5f, 0.0f, 5.5f); h.pump();
+    {
+        const Note n4 = *s.findNote (id4);
+        CHECK (n4.state == NoteState::Manual && n4.editedPitch == n4.originalCentre && n4.vibratoDepthCents > 50.0f, "vibrato edit makes the note Manual at its centre (depth %.0fc)", n4.vibratoDepthCents);
+        const double t = 0.5 * (n4.stableStart + n4.stableEnd);
+        const float dd = n4.originalCentre + 0.37f;
+        const float want = n4.editedPitch + n4.slowAt (t) + n4.vibratoDepthCents * 0.01f * (float) std::sin (2.0 * kPi * n4.vibratoRateHz * 0.5 * (t - n4.stableStart));
+        CHECK (h.overrideTarget (t, dd, tg) && std::fabs (tg - want) < 1e-4f, "vibrato resynthesised at half rate (%.4f vs %.4f)", tg, want);
+    }
+    // draw a line 65 -> 66 over the middle of note 1
+    const double da = n1.start + 0.05, db = n1.start + 0.25;
+    CHECK (s.drawPitch (id1, da, 65.0f, db, 66.0f), "draw");
+    h.pump();
+    CHECK (h.overrideTarget (n1.start + 0.15, d, tg) && std::fabs (tg - 65.5f) < 0.01f, "drawn curve is followed (%.4f)", tg);
+    CHECK (h.overrideTarget (n1.start + 0.28, d, tg) && std::fabs (tg - plain (n1.start + 0.28)) < 1e-5f, "outside the drawn range: the edit");
+    s.drawPitch (id1, n1.start + 0.25, 66.0f, n1.start + 0.27, 67.0f); h.pump();
+    CHECK (h.overrideTarget (n1.start + 0.15, d, tg) && std::fabs (tg - 65.5f) < 0.01f && h.overrideTarget (n1.start + 0.262, d, tg) && std::fabs (tg - 66.6f) < 0.05f,
+           "a second stroke extends the curve, the first part stays (%.3f)", tg);
+    CHECK (s.findNote (id1)->drawn.size() >= 20 && std::fabs (s.findNote (id1)->drawn.front().time / kDriftStep - std::round (s.findNote (id1)->drawn.front().time / kDriftStep)) < 1e-6,
+           "drawn on the absolute 10 ms grid");
+    // table and Note::mapPitch agree with everything on
+    s.setTransition (id1, 0.05f, 0.05f, 0.3f); s.setTilt (id1, -1.0f, mid); s.setVibrato (id1, 1.0f, 30.0f, 6.0f); h.pump();
+    {
+        const Note nn = *s.findNote (id1);
+        double worst = 0;
+        for (double t = nn.start; t < nn.end; t += 0.003)
+        {
+            float x = 0;
+            if (h.overrideTarget (t, d, x)) worst = std::max (worst, (double) std::fabs (x - nn.mapPitch (t, d)));
+            else worst = 1e9;
+        }
+        CHECK (worst < 1e-5, "realtime table == Note::mapPitch with all tools on (%.2g)", worst);
+    }
+    CHECK (s.clearDrawn (id1) && s.findNote (id1)->drawn.empty(), "clear drawn");
+    // split keeps the tool edits on the right halves
+    s.setFades (id4, 0.05f, 0.05f);
+    const Note before4 = *s.findNote (id4);
+    const uint32_t r4 = s.split (id4, 0.5 * (before4.start + before4.end));
+    CHECK (r4 != 0 && s.findNote (id4)->fx.fadeIn == 0.05f && s.findNote (id4)->fx.fadeOut == 0.0f && s.findNote (r4)->fx.fadeIn == 0.0f
+           && s.findNote (r4)->fx.fadeOut == 0.05f && s.findNote (r4)->fx.vibRateScale == 0.5f, "split: fade-in left, fade-out right, other edits both");
+    CHECK (s.merge (id4, r4) && s.findNote (id4)->fx.fadeIn == 0.05f && s.findNote (id4)->fx.fadeOut == 0.05f, "merge: fades from both ends");
+}
+
+static void testOctaveFix()
+{
+    std::printf ("[fix octave]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    const Note o = s.notes()[3];
+    CHECK (s.fixOctave (o.id, 12) && ! s.fixOctave (o.id, 7), "fix +12 (7 rejected)");
+    const Note* n = s.findNote (o.id);
+    CHECK (n->originalCentre == o.originalCentre + 12.0f && n->curve.front().midi == o.curve.front().midi + 12.0f && n->fx.octave == 12
+           && n->editedPitch == o.editedPitch + 12.0f, "curve and centre move up an octave");
+    s.setEditedPitch (o.id, 77.0f); h.pump();
+    const double mid = 0.5 * (o.start + o.end);
+    float tg = 0;
+    const float d = o.originalCentre + 0.15f;   // the engines still detect the low octave
+    CHECK (h.overrideTarget (mid, d, tg) && std::fabs (tg - (65.0f + d - o.originalCentre)) < 2e-4f, "matched in the detected octave, target in it (%.4f)", tg);
+    CHECK (! h.overrideTarget (mid, o.originalCentre + 12.0f, tg), "the corrected octave is not what the engines see");
+    // round trip and re-segmentation keep the fix
+    const std::string a = s.serialize();
+    NoteSession t;
+    CHECK (t.deserialize (a) && sameNotes (s, t) && t.serialize() == a, "octave fix survives save / load (curve refs rebuilt)");
+    t.setDetail (0.7f);
+    bool found = false;
+    for (const Note& q : t.notes())
+        if (q.start < mid && q.end > mid && q.fx.octave == 12 && std::fabs (q.originalCentre - (o.originalCentre + 12.0f)) < 0.2f && q.editedPitch > 76.5f) found = true;
+    CHECK (found, "re-segmentation keeps the octave fix and the edit");
+    CHECK (s.fixOctave (o.id, -12) && s.findNote (o.id)->fx.octave == 0 && s.findNote (o.id)->originalCentre == o.originalCentre, "fix back");
+    CHECK (NoteSession::noteConfidence (o) > 0.5f, "confidence of a clean note (%.2f)", NoteSession::noteConfidence (o));
+}
+
+static void testSerializeV4()
+{
+    std::printf ("[serialization v4: tool edits + coverage]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    h.commitCoverage();
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    const auto& ns = s.notes();
+    s.setGainDb (ns[0].id, -4.5f); s.setMuted (ns[1].id, true); s.setFades (ns[2].id, 0.03f, 0.07f); s.setFormant (ns[3].id, -2.5f);
+    s.setTransition (ns[4].id, 0.06f, 0.02f, 0.4f); s.setTilt (ns[5].id, 1.5f, ns[5].start + 0.1); s.setVibrato (ns[6].id, 1.3f, 20.0f, 4.0f);
+    s.drawPitch (ns[7].id, ns[7].start + 0.1, 61.0f, ns[7].start + 0.3, 59.5f);
+    s.fixOctave (ns[6].id, -12);
+    CHECK (! s.coverage().empty() && s.isCovered (T0 + 1.0) && ! s.isCovered (T0 + 5.0), "coverage after a pass");
+    const std::string a = s.serialize();
+    NoteSession t;
+    CHECK (a[4] == 4 && t.deserialize (a) && sameNotes (s, t) && t.serialize() == a && t.coverage() == s.coverage(), "v4 round trip: identical bytes, edits and coverage");
+    bool rejected = true;
+    for (size_t cut = a.size() - 40; cut < a.size(); ++cut) { NoteSession x; rejected = rejected && ! x.deserialize (a.substr (0, cut)); }
+    CHECK (rejected, "truncated v4 tails rejected");
+    std::printf ("  %zu bytes with tool edits\n", a.size());
+}
+
+static void testLeveling()
+{
+    std::printf ("[leveling]\n");
+    NoteSession s;
+    const double hop = 128.0 / 44100.0;
+    captureInto (s, sungLine (1.0, 4.0, hop, 5, [] (double t) { return t < 2.0 ? 60.0f : (t < 3.0 ? 64.0f : 67.0f); },
+                              [] (double t) { if ((t > 1.95 && t < 2.05) || (t > 2.95 && t < 3.05)) return 0.0f; return t < 2.0 ? 0.1f : (t < 3.0 ? 0.4f : 0.2f); }));
+    CHECK (s.notes().size() == 3, "3 notes (%zu)", s.notes().size());
+    if (s.notes().size() != 3) return;
+    std::vector<uint32_t> ids;
+    std::vector<float> L;
+    for (const Note& n : s.notes()) { ids.push_back (n.id); L.push_back (NoteSession::noteLoudnessDb (n)); }
+    CHECK (std::fabs (L[0] - 20.0f * std::log10 (0.1f)) < 0.5f && std::fabs (L[1] - 20.0f * std::log10 (0.4f)) < 0.5f, "loudness (%.2f, %.2f, %.2f dB)", L[0], L[1], L[2]);
+    const float mean = (L[0] + L[1] + L[2]) / 3.0f;
+    CHECK (s.levelNotes (ids, 0.5f) == 3, "level 50%%");
+    for (size_t i = 0; i < 3; ++i)
+        CHECK (std::fabs (s.findNote (ids[i])->fx.gainDb - 0.5f * (mean - L[i])) < 1e-4f, "half way to the mean (note %zu)", i);
+    s.levelNotes (ids, 1.0f);
+    float lo = 1e9f, hi = -1e9f;
+    for (size_t i = 0; i < 3; ++i) { const float v = L[i] + s.findNote (ids[i])->fx.gainDb; lo = std::min (lo, v); hi = std::max (hi, v); }
+    CHECK (hi - lo < 1e-3f && std::fabs (lo - mean) < 1e-3f, "100%%: all equally loud at the mean");
+    CHECK (s.findNote (ids[0])->state == NoteState::Auto, "leveling keeps the pitch auto-tuned");
+}
+
+static void testUndo()
+{
+    std::printf ("[undo / redo]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    captureVia (h, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    NoteSession& s = h.session();
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    EditHistory hist;
+    const std::string orig = s.serialize();
+    const uint32_t a = s.notes()[1].id, b = s.notes()[2].id;
+    hist.checkpoint (s); s.setEditedPitch (a, 63.0f);
+    hist.checkpoint (s); s.setGainDb (b, -6.0f);
+    hist.checkpoint (s); const uint32_t r = s.split (b, 0.5 * (s.findNote (b)->start + s.findNote (b)->end));
+    hist.checkpoint (s); s.setDetail (0.9f);
+    const std::string edited = s.serialize();
+    CHECK (r != 0 && hist.undoSteps() == 4 && hist.canUndo (s) && ! hist.canRedo (s), "4 steps recorded");
+    CHECK (hist.undo (s) && s.detail() == 0.5f && s.findNote (r) != nullptr, "undo detail change");
+    CHECK (hist.undo (s) && s.findNote (r) == nullptr && s.notes().size() == 8, "undo split");
+    CHECK (hist.undo (s) && s.findNote (b)->fx.gainDb == 0.0f, "undo gain");
+    CHECK (hist.undo (s) && s.findNote (a)->state == NoteState::Auto && ! hist.undo (s), "undo pitch, then nothing left");
+    { NoteSession o0; o0.deserialize (orig); CHECK (sameNotes (s, o0), "back to the original notes (ids are never reused)"); }
+    CHECK (hist.redo (s) && hist.redo (s) && hist.redo (s) && hist.redo (s) && ! hist.redo (s) && s.serialize() == edited, "redo all 4, byte for byte");
+    hist.undo (s);
+    hist.checkpoint (s); s.setMuted (a, true);
+    CHECK (! hist.canRedo (s), "a new edit clears redo");
+    // a drag is one step; an unchanged drag none
+    const size_t n0 = hist.undoSteps();
+    hist.begin (s); for (int i = 0; i < 10; ++i) s.setEditedPitch (a, 60.0f + (float) i * 0.1f); hist.commit (s);
+    hist.begin (s); hist.commit (s);
+    CHECK (hist.undoSteps() == n0 + 1, "drag = one undo step");
+    // new captured material clears the history
+    captureVia (h, render ({ melody (T0 + 5) }, T0 + 5, T0 + 8.7, hop, 8));
+    CHECK (! hist.canUndo (s) && ! hist.canRedo (s), "new capture clears undo history");
+    hist.maxSteps = 3;
+    for (int i = 0; i < 10; ++i) { hist.checkpoint (s); s.setGainDb (a, -1.0f * (float) i); }
+    CHECK (hist.undoSteps() == 3, "history capped");
+}
+
+static void testAutoCapture()
+{
+    std::printf ("[auto capture]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteHooks h;
+    h.autoCapture = true;
+    auto play = [&] (const std::vector<CaptureFrame>& fr) {
+        for (size_t i = 0; i < fr.size(); ++i) { h.onDetected (fr[i].time, fr[i].midi, fr[i].amp, fr[i].count); if (i % 12 == 11) h.pump(); }
+        h.pump (true);
+    };
+    const auto pass1 = render ({ melody (T0) }, T0, T0 + 3.7, hop, 7);
+    play (pass1);
+    NoteSession& s = h.session();
+    CHECK (s.notes().size() == 8, "first play records the notes (%zu)", s.notes().size());
+    if (s.notes().size() != 8) return;
+    CHECK (! h.coveredAt (T0 + 1.0), "pass not committed while it may continue");
+    // edit, then the DAW loops back and plays the same part again (sung differently: +2 st)
+    const uint32_t id = s.notes()[3].id;
+    s.setEditedPitch (id, 66.0f); h.pump();
+    const std::string before = s.serialize();
+    Voice up = melody (T0); for (auto& n : up) n.c += 2.0f;
+    const auto pass2 = render ({ up }, T0, T0 + 3.7, hop, 9);
+    play (pass2);
+    CHECK (h.coveredAt (T0 + 1.0) && h.coveredAt (T0 + 3.0) && ! h.coveredAt (T0 + 5.0), "first pass committed on the jump back");
+    NoteSession cmp; cmp.deserialize (before);
+    CHECK (sameNotes (s, cmp), "the loop leaves captured notes and edits alone");
+    CHECK (h.audioBlockedAt (T0 + 1.0) && ! h.audioBlockedAt (T0 + 5.0), "stored audio is protected where covered");
+    // new territory is recorded
+    const auto pass3 = render ({ melody (T0 + 5) }, T0 + 5, T0 + 8.7, hop, 10);
+    play (pass3);
+    CHECK (s.notes().size() == 16 && s.findNote (id)->editedPitch == 66.0f, "a new section is added, the edit stays (%zu notes)", s.notes().size());
+    // silence over an uncovered stretch does not re-segment
+    h.commitCoverage();
+    const uint64_t mr = s.materialRevision();
+    std::vector<CaptureFrame> quiet;
+    for (double t = T0 + 20; t < T0 + 21; t += hop) { CaptureFrame f; f.time = t; quiet.push_back (f); }
+    play (quiet);
+    CHECK (s.materialRevision() == mr && ! h.coveredAt (T0 + 20.5), "silence: no re-segmentation, stays uncovered");
+    // CAPTURE (re-capture) replaces even covered material
+    h.captureArmed = true;
+    play (pass2);
+    h.captureArmed = false;
+    h.pump (true);
+    bool movedUp = false;
+    for (const Note& n : s.notes()) if (n.start >= T0 - 0.1 && n.start < T0 + 0.3 && std::fabs (n.originalCentre - 62.0f) < 0.2f) movedUp = true;
+    CHECK (movedUp, "re-capture replaced the first section (first note now 62, was 60)");
+    h.autoCapture = false;
+    CHECK (h.audioBlockedAt (T0 + 50.0), "nothing stored with both captures off");
+}
+
+static void testShiftImport()
+{
+    std::printf ("[shift / import]\n");
+    const double T0 = 10.0, hop = 128.0 / 44100.0;
+    NoteSession s;
+    captureInto (s, render ({ melody (T0) }, T0, T0 + 3.7, hop, 7));
+    std::vector<WaveBin> bins;
+    for (int64_t k = 10000; k < 13700; ++k) bins.push_back ({ k, -0.1f, 0.2f });
+    s.addWaveform (bins.data(), bins.size()); s.endTake();
+    s.addCoverage (T0, T0 + 3.7);
+    if (s.notes().size() != 8) { CHECK (false, "need 8 notes"); return; }
+    const uint32_t id = s.notes()[2].id;
+    s.setEditedPitch (id, 65.0f); s.drawPitch (id, s.notes()[2].start + 0.1, 64.0f, s.notes()[2].start + 0.2, 64.5f);
+    const Note o = *s.findNote (id);
+    const size_t nf = s.frames().size();
+    s.shiftRange (T0 - 0.1, T0 + 3.8, 0.25);
+    const Note* n = s.findNote (id);
+    double w0 = 0, w1 = 0;
+    s.waveformExtent (w0, w1);
+    CHECK (n != nullptr && std::fabs (n->start - (o.start + 0.25)) < 1e-9 && n->editedPitch == 65.0f && s.frames().size() == nf
+           && std::fabs (s.frames().front().time - (T0 + 0.25)) < 1e-6 && std::fabs (w0 - 10.25) < 1e-9 && s.isCovered (T0 + 3.9) && ! s.isCovered (T0 + 0.1),
+           "shift +250 ms moves frames, notes, edits, waveform, coverage");
+    CHECK (n != nullptr && n->drawn.size() == o.drawn.size() && std::fabs (n->drawn.front().time - (o.drawn.front().time + 0.25)) < 1e-9, "drawn curve moves on its grid");
+    NoteSession t;
+    CHECK (t.deserialize (s.serialize()) && sameNotes (s, t), "shifted session round trips");
+    s.shiftRange (T0 + 0.15, T0 + 3.95, -0.25);
+    CHECK (s.findNote (id) && std::fabs (s.findNote (id)->start - o.start) < 1e-9 && s.frames().size() == nf, "shift back");
+    // import: replaces the range, covers it whole, segments
+    Voice up = melody (T0); for (auto& v : up) v.c += 1.0f;
+    const auto fr = render ({ up }, T0, T0 + 3.7, hop, 3);
+    s.importMaterial (T0, T0 + 3.7, fr, {});
+    int ok = 0;
+    for (const Note& q : s.notes()) for (const NSpec& v : up) if (std::fabs (q.start - v.t0) < 0.06 && std::fabs (q.originalCentre - v.c) < 0.1f) { ++ok; break; }
+    CHECK (s.notes().size() == 8 && ok == 8 && s.isCovered (T0 + 1.55), "import: 8 new notes, the breath gap covered too (%zu, %d)", s.notes().size(), ok);
+}
+
+static bool readMidi (const std::string& f, int& ppq, long& uspq, std::vector<std::array<long, 4>>& notes, std::vector<std::array<long, 3>>& bends, int& rpnRange)
+{
+    auto be = [&] (size_t p, int n) { long v = 0; for (int i = 0; i < n; ++i) v = (v << 8) | (uint8_t) f[p + (size_t) i]; return v; };
+    if (f.size() < 22 || f.compare (0, 4, "MThd") != 0 || be (4, 4) != 6 || be (8, 2) != 0 || be (10, 2) != 1) return false;
+    ppq = (int) be (12, 2);
+    if (f.compare (14, 4, "MTrk") != 0) return false;
+    const size_t len = (size_t) be (18, 4), end = 22 + len;
+    if (end != f.size()) return false;
+    size_t p = 22; long tick = 0;
+    while (p < end)
+    {
+        long d = 0; uint8_t b;
+        do { b = (uint8_t) f[p++]; d = (d << 7) | (b & 0x7f); } while (b & 0x80);
+        tick += d;
+        b = (uint8_t) f[p];
+        if (b == 0xFF)
+        {
+            const uint8_t ty = (uint8_t) f[p + 1]; const size_t l = (uint8_t) f[p + 2];
+            if (ty == 0x51) uspq = be (p + 3, 3);
+            p += 3 + l;
+            if (ty == 0x2F) break;
+            continue;
+        }
+        const int status = b; ++p;
+        const int hi = status & 0xF0, ch = status & 0x0F;
+        const int d1 = (uint8_t) f[p], d2 = (uint8_t) f[p + 1]; p += 2;
+        if (hi == 0x90 && d2 > 0) notes.push_back ({ tick, -1, d1, d2 });
+        else if (hi == 0x80 || (hi == 0x90 && d2 == 0)) { for (auto& n : notes) if (n[1] < 0 && n[2] == d1) { n[1] = tick; break; } }
+        else if (hi == 0xE0) bends.push_back ({ tick, ch, d1 | (d2 << 7) });
+        else if (hi == 0xB0 && d1 == 6) rpnRange = d2;
+    }
+    return p == end;
+}
+
+static void testToolsReportMidi()
+{
+    std::printf ("[off-pitch report, phrases, MIDI export]\n");
+    NoteSession s;
+    const double hop = 128.0 / 44100.0;
+    Voice v { { 1.0, 1.5, 60.3f, 0.0f, 5, 0 }, { 1.6, 2.1, 62.0f, 0.0f, 5, 0 }, { 2.2, 2.7, 64.45f, 0.0f, 5, 0 }, { 3.5, 4.0, 64.9f, 0.0f, 5, 0 } };
+    captureInto (s, render ({ v }, 1.0, 4.0, hop, 3, 1.0f));
+    CHECK (s.notes().size() == 4, "4 notes");
+    if (s.notes().size() != 4) return;
+    const auto rep = offPitchNotes (s, {}, 2);
+    CHECK (rep.size() == 2 && rep[0].id == s.notes()[2].id && rep[0].cents > 40 && rep[1].id == s.notes()[0].id && rep[1].cents > 25, "worst two: 64.45 (+45c), 60.3 (+30c)");
+    const auto all = offPitchNotes (s, {});
+    CHECK (all.size() == 4 && all[3].id == s.notes()[1].id && all[2].cents < -5, "all ranked, 62.0 last, 64.9 flat of 65 (%.1f)", all.size() == 4 ? all[2].cents : 0.0f);
+    s.setEditedPitch (s.notes()[2].id, 64.0f);
+    CHECK (offPitchNotes (s, {}, 1)[0].id == s.notes()[0].id, "an edited note is judged by its edited pitch");
+    // phrases
+    const auto ph = groupPhrases (s, {}, 0.3);
+    CHECK (ph.size() == 2 && ph[0].ids.size() == 3 && ph[1].ids.size() == 1 && std::fabs (ph[1].start - s.notes()[3].start) < 1e-9, "phrases split at the 0.8 s gap");
+    CHECK (groupPhrases (s, {}, 0.05).size() == 4 && groupPhrases (s, { s.notes()[1].id, s.notes()[2].id }, 0.3).size() == 1, "smaller gap / subset");
+    // MIDI
+    s.setMuted (s.notes()[3].id, true);
+    MidiExportOptions mo; mo.bpm = 100.0; mo.ppq = 480; mo.pitchBend = true; mo.bendRange = 2;
+    const auto mn = midiNotesFromSession (s, {}, [] (float m) { return std::round (m); }, mo);
+    CHECK (mn.size() == 3 && mn[0].pitch == 60 && mn[1].pitch == 62 && mn[2].pitch == 64, "3 MIDI notes (muted left out), pitches 60 62 64");
+    const std::string f = writeMidiFile (mn, mo);
+    int ppq = 0, range = 0; long uspq = 0;
+    std::vector<std::array<long, 4>> nn; std::vector<std::array<long, 3>> bb;
+    const bool ok = readMidi (f, ppq, uspq, nn, bb, range);
+    CHECK (ok && ppq == 480 && uspq == 600000 && range == 2, "valid SMF, tempo 100 bpm, bend range 2");
+    CHECK (nn.size() == 3 && nn[0][2] == 60 && nn[2][2] == 64 && std::labs (nn[0][0] - std::lround (s.notes()[0].start * 100.0 / 60.0 * 480)) <= 1
+           && std::labs (nn[0][1] - std::lround (s.notes()[0].end * 100.0 / 60.0 * 480)) <= 1, "note times in ticks from the song start");
+    bool bendsOk = ! bb.empty();
+    for (auto& e : bb) bendsOk = bendsOk && e[2] >= 0 && e[2] <= 16383;
+    CHECK (bendsOk && std::labs (bb.front()[2] - 8192) < 820, "pitch bends present, near centre for an auto-tuned note");
+    MidiExportOptions nb = mo; nb.pitchBend = false;
+    std::vector<std::array<long, 4>> nn2; std::vector<std::array<long, 3>> bb2; int r2 = 0;
+    CHECK (readMidi (writeMidiFile (midiNotesFromSession (s, {}, {}, nb), nb), ppq, uspq, nn2, bb2, r2) && bb2.empty() && nn2.size() == 3, "without pitch bend");
+    CHECK (pitchBendValue (2.0f, 2) == 16383 && pitchBendValue (-2.0f, 2) == 0 && pitchBendValue (0.0f, 2) == 8192 && pitchBendValue (1.0f, 2) == 12288, "bend scaling");
+}
+
 int main (int argc, char** argv)
 {
     std::setvbuf (stdout, nullptr, _IONBF, 0);
@@ -1621,6 +2049,15 @@ int main (int argc, char** argv)
         testDetailSerialize();
         testThroughLine();
         testMacros();
+        testLevelEditsTable();
+        testPitchTools();
+        testOctaveFix();
+        testSerializeV4();
+        testLeveling();
+        testUndo();
+        testAutoCapture();
+        testShiftImport();
+        testToolsReportMidi();
     }
     testConcurrency();
     if (! tsanOnly) testSpeed();

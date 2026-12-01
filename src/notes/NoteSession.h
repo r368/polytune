@@ -51,6 +51,10 @@ struct Note
     float driftScale = 1.0f;       // Pitch Drift: slow part 0 = remove, 1 = keep, 2 = double
     NoteState state = NoteState::Auto;
     std::vector<PitchPoint> curve; // captured pitch + amplitude of this note, time-sorted (for drawing)
+    // ---- tool edits (v4) -------------------------------------------------------------------
+    NoteFx fx;                     // amplitude, fades, formant, transition, tilt, vibrato, octave fix
+    std::vector<PitchPoint> drawn; // DRAW tool: the wanted pitch (absolute MIDI) on a uniform kDriftStep
+                                   // grid (drawn[k].time = drawn[0].time + k * kDriftStep); empty = none
 
     double length() const { return end - start; }
     // slow(t) = drift(t) - originalCentre, interpolated; 0 outside the drift curve
@@ -59,14 +63,44 @@ struct Note
         if (drift.empty()) return 0.0f;
         return driftSlowAt ([this] (uint32_t k) { return drift[k].midi; }, (uint32_t) drift.size(), drift.front().time, originalCentre, time);
     }
+    NoteSpan span() const { return { start, end, stableStart, stableEnd, vibratoDepthCents, vibratoRateHz }; }
     // The pitch this note produces at `time` for a sung pitch (same maths as the realtime
     // override). Draw the corrected curve with mapPitch(curve[i].time, curve[i].midi).
-    //   Manual: editedPitch + driftScale * slow(t) + modScale * (sung - originalCentre - slow(t))
+    //   Manual: manualPitchFx (edited centre, drift/modulation scales, tilt, vibrato, drawn curve,
+    //           per-note transitions); without tool edits:
+    //           editedPitch + driftScale * slow(t) + modScale * (sung - originalCentre - slow(t))
     //   Bypass: sung.   Auto: sung (auto-tune decides at playback; the GUI draws it separately).
+    // `sung` is in the note's (octave-corrected) domain, like curve[].midi.
     float mapPitch (double time, float sung) const
     {
         if (state != NoteState::Manual) return sung;
-        return manualPitch (editedPitch, originalCentre, modScale, driftScale, slowAt (time), sung);
+        if (fx.isDefault() && drawn.empty()) return manualPitch (editedPitch, originalCentre, modScale, driftScale, slowAt (time), sung);
+        float dv = 0.0f;
+        const float dw = drawn.empty() ? 0.0f : drawnAt ([this] (uint32_t k) { return drawn[k].midi; }, (uint32_t) drawn.size(), drawn.front().time, time, dv);
+        return manualPitchFx (fx, span(), time, editedPitch, originalCentre, modScale, driftScale, slowAt (time), sung, dw, dv);
+    }
+    // Linear output gain of the note at `time` (Amplitude tool, mute, fades).
+    float gainAt (double time) const { return noteGainAt (fx, start, end, time); }
+    // True if anything was edited (pitch state, scales, tool edits or a drawn curve).
+    bool isEdited() const
+    {
+        return state != NoteState::Auto || editedPitch != originalCentre || modScale != 1.0f || driftScale != 1.0f
+            || ! fx.isDefault() || ! drawn.empty();
+    }
+};
+
+// The editable part of a session (for undo / redo): the notes with their edits and the note
+// detail. Captured frames and the waveform are not part of it.
+struct EditState
+{
+    std::vector<Note> notes;
+    uint32_t nextId = 1;
+    float detail = 0.5f;
+    size_t bytes() const
+    {
+        size_t b = sizeof (EditState);
+        for (const Note& n : notes) b += sizeof (Note) + (n.curve.size() + n.drift.size() + n.drawn.size()) * sizeof (PitchPoint);
+        return b;
     }
 };
 
@@ -226,9 +260,67 @@ public:
     void deleteRange (double t0, double t1);
     void clear();
 
+    // ---- tool edits (Melodyne-style tools). All return false for an unknown id / invalid value.
+    // Level edits (gain, mute, fades, formant) keep the note's pitch state (an Auto note stays
+    // auto-tuned); pitch edits (transition, tilt, vibrato, drawing) make an Auto note Manual with
+    // editedPitch = originalCentre.
+    bool setGainDb (uint32_t id, float db);                       // clamped to -60 .. +24
+    bool setMuted (uint32_t id, bool muted);
+    bool setFades (uint32_t id, float fadeIn, float fadeOut);     // s, each clamped to 0 .. half the note
+    bool setFormant (uint32_t id, float semis);                   // clamped to -12 .. +12
+    bool setTransition (uint32_t id, float inSec, float outSec, float shape);   // s clamped to 0 .. 0.5 / note length; shape 0..1
+    bool setTilt (uint32_t id, float semisPerSec, double anchor); // clamped to +-24 st/s; anchor clamped into the note
+    // vibRateScale clamped to 0.25 .. 4, addCents to 0 .. 200, addRateHz to 0.5 .. 12
+    bool setVibrato (uint32_t id, float vibRateScale, float addCents, float addRateHz);
+    // DRAW tool: sets the drawn pitch over [ta, tb] (clipped to the note) to the line from ma to mb,
+    // creating or extending the note's drawn curve (grid points between existing samples and the new
+    // range are filled by linear interpolation). Makes the note Manual.
+    bool drawPitch (uint32_t id, double ta, float ma, double tb, float mb);
+    bool clearDrawn (uint32_t id);
+    // FIX OCTAVE: moves the note's detection by semis (+-12): curve, drift, centre, edited pitch and
+    // drawn curve move with it, fx.octave records the total (clamped to +-24).
+    bool fixOctave (uint32_t id, int semis);
+    // LEVELING: moves each note's loudness (noteLoudnessDb + gainDb) towards the mean of the given
+    // notes by `amount` (0..1, 1 = all equally loud). Notes without amplitude are skipped. Returns
+    // the number changed.
+    int levelNotes (const std::vector<uint32_t>& ids, float amount);
+    // The note's sung loudness: dB of the amplitude-weighted RMS of its curve amplitudes over the
+    // stable part (whole note if it has none); -inf (lowest float) if it has no amplitudes.
+    static float noteLoudnessDb (const Note& n);
+    // A rough detection confidence 0..1 from how continuous and smooth the captured curve is.
+    static float noteConfidence (const Note& n);
+
+    // ---- undo / redo -------------------------------------------------------------------------
+    EditState editState() const;
+    // Restores notes, ids and detail. Frames/waveform are untouched. Notes whose time span no
+    // longer holds captured frames keep their curve as stored.
+    void restoreEditState (const EditState& st);
+    // Changes when captured material changes the notes (segmentation of new frames, imports,
+    // shifts, clear, load): the undo history is no longer valid then.
+    uint64_t materialRevision() const { return materialRevision_; }
+
+    // ---- capture coverage (AUTO CAPTURE) -----------------------------------------------------
+    // Time ranges that hold captured or imported material. AUTO CAPTURE only records where nothing
+    // is covered yet; CAPTURE (re-capture) records everywhere. Merged, sorted, non-overlapping.
+    void addCoverage (double t0, double t1);
+    void removeCoverage (double t0, double t1);
+    bool isCovered (double t) const;
+    const std::vector<std::pair<double, double>>& coverage() const { return coverage_; }
+    uint64_t coverageRevision() const { return coverageRevision_; }
+
+    // ---- moving material (import placement / auto-align) -----------------------------------
+    // Moves every frame, waveform bin (rounded to 1 ms), note and coverage range in [t0, t1] by
+    // delta seconds; whatever was at the destination is removed first. Notes partly inside the range
+    // move if their start is inside. No re-segmentation: notes and edits move intact.
+    void shiftRange (double t0, double t1, double delta);
+    // Replaces everything in [t0, t1] by these frames and waveform bins (an imported file), marks
+    // [t0, t1] covered and segments the range. Edits of notes in the range are transferred when the
+    // new notes match (as for a re-capture).
+    void importMaterial (double t0, double t1, const std::vector<CaptureFrame>& frames, const std::vector<WaveBin>& bins);
+
     // ---- persistence --------------------------------------------------------------------
-    std::string serialize() const;                     // versioned compact binary (v3)
-    bool deserialize (const std::string& data);       // v1, v2 or v3; false (session unchanged) on bad data
+    std::string serialize() const;                     // versioned compact binary (v4)
+    bool deserialize (const std::string& data);       // v1 .. v4; false (session unchanged) on bad data
                                                        // (v1/v2 load with the default detail)
 
     // ---- realtime table -----------------------------------------------------------------
@@ -254,6 +346,8 @@ private:
     void waveRange (int64_t k0, int64_t k1, int& mn, int& mx) const;    // code min/max over [k0, k1]
 
     void touch() { ++revision_; tableDirty_ = true; }
+    void touchMaterial() { ++materialRevision_; touch(); }
+    Note* editable (uint32_t id, bool pitchEdit);   // find + (pitchEdit: Auto -> Manual)
     Note* find (uint32_t id);
     void sortNotes();
     void markDirty (double t0, double t1);
@@ -278,6 +372,9 @@ private:
     int64_t waveTakeLast_ = 0;
     bool tableDirty_ = true;
     OverrideStore* store_ = nullptr;
+    uint64_t materialRevision_ = 0;
+    std::vector<std::pair<double, double>> coverage_;
+    uint64_t coverageRevision_ = 0;
 };
 
 // Computes a note's analysis fields (stableStart/End, originalCentre, drift, vibrato, peakAmp)

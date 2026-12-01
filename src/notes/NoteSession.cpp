@@ -1300,7 +1300,7 @@ struct Reader
 };
 
 constexpr char kMagic[4] = { 'P', 'T', 'N', 'S' };
-constexpr uint8_t kVersion = 3;
+constexpr uint8_t kVersion = 4;
 
 } // namespace
 
@@ -1360,6 +1360,8 @@ NoteSession& NoteSession::operator= (const NoteSession& o)
     revision_ = o.revision_ + 1; tableVersion_ = o.tableVersion_; dirty_ = o.dirty_;
     dirty0_ = o.dirty0_; dirty1_ = o.dirty1_; takeOpen_ = false; takeLast_ = 0.0;
     tableDirty_ = true; store_ = keep; // a copy never publishes into the source's store
+    materialRevision_ = o.materialRevision_ + 1;
+    coverage_ = o.coverage_; coverageRevision_ = o.coverageRevision_ + 1;
     return *this;
 }
 
@@ -1414,8 +1416,17 @@ void NoteSession::addFrames (const CaptureFrame* in, size_t count)
         }
         const bool cont = takeOpen_ && q[0].time >= takeLast_ && q[0].time - takeLast_ <= cfg_.takeGap;
         const double lo = cont ? takeLast_ : q[0].time;
+        // Only material with voiced frames (new or replaced) can change the notes: an unvoiced run
+        // replacing unvoiced frames (silence passed by AUTO CAPTURE) needs no re-segmentation.
+        bool voiced = false;
+        for (const CaptureFrame& f : q) if (f.count > 0) { voiced = true; break; }
+        if (! voiced)
+            for (size_t k = cont ? (size_t) (std::upper_bound (frames_.begin(), frames_.end(), lo, [] (double t, const CaptureFrame& x) { return t < x.time; }) - frames_.begin())
+                                 : firstFrameAtOrAfter (lo);
+                 k < frames_.size() && frames_[k].time <= q.back().time; ++k)
+                if (frames_[k].count > 0) { voiced = true; break; }
         replaceFrames (q.data(), q.size(), lo, cont);
-        markDirty (lo, q.back().time);
+        if (voiced) markDirty (lo, q.back().time);
         takeOpen_ = true;
         takeLast_ = q.back().time;
         i = j;
@@ -1602,12 +1613,14 @@ void NoteSession::segmentPending()
     if (! dirty_) return;
     dirty_ = false;
     resegmentRange (dirty0_, dirty1_, false);
+    touchMaterial();
 }
 
 void NoteSession::resegmentAll()
 {
     dirty_ = false;
     resegmentRange (-kInf, kInf, true);
+    touchMaterial();
 }
 
 void NoteSession::setDetail (float d)
@@ -1619,6 +1632,31 @@ void NoteSession::setDetail (float d)
     cfg_.detail = d;
     dirty_ = false;
     resegmentRange (-kInf, kInf, true, true);
+}
+
+namespace {
+// Moves a note's pitch data by semis (octave fix): curve, drift, drawn, centre and edited pitch.
+void shiftNotePitch (Note& nt, float semis)
+{
+    if (semis == 0.0f) return;
+    for (PitchPoint& p : nt.curve) p.midi += semis;
+    for (PitchPoint& p : nt.drift) p.midi += semis;
+    for (PitchPoint& p : nt.drawn) p.midi += semis;
+    nt.originalCentre += semis;
+    nt.editedPitch += semis;
+}
+
+// A freshly segmented note (detected domain) takes over the edits of an old note: octave fix
+// first (so centres compare in the same domain), then the tool edits and the drawn curve.
+void takeToolEdits (Note& nt, const Note& o)
+{
+    if (o.fx.octave != 0) shiftNotePitch (nt, (float) o.fx.octave);
+    nt.fx = o.fx;
+    nt.drawn = o.drawn;
+}
+
+// The note centre in the domain the engines detect (octave fix undone).
+inline float detectedCentre (const Note& n) { return n.originalCentre - (float) n.fx.octave; }
 }
 
 void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityTransfer)
@@ -1689,7 +1727,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityT
         struct Key { double t; float m; uint32_t o; };
         std::vector<Key> keys;
         for (size_t j = 0; j < old.size(); ++j)
-            for (const PitchPoint& p : old[j].curve) keys.push_back ({ p.time, p.midi, (uint32_t) j });
+            for (const PitchPoint& p : old[j].curve) keys.push_back ({ p.time, p.midi - (float) old[j].fx.octave, (uint32_t) j });
         auto less = [] (const Key& x, const Key& y) { return x.t < y.t || (x.t == y.t && (x.m < y.m || (x.m == y.m && x.o < y.o))); };
         std::sort (keys.begin(), keys.end(), less);
         struct Pair { size_t shared, n, o; };
@@ -1713,9 +1751,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityT
         auto majority = [&] (const Pair& pr) {
             return 2 * pr.shared >= fresh[pr.n].curve.size() || 2 * pr.shared >= old[pr.o].curve.size();
         };
-        auto edited = [] (const Note& o) {
-            return o.state != NoteState::Auto || o.editedPitch != o.originalCentre || o.modScale != 1.0f || o.driftScale != 1.0f;
-        };
+        auto edited = [] (const Note& o) { return o.isEdited(); };
         std::sort (pairs.begin(), pairs.end(), [] (const Pair& x, const Pair& y) {
             return x.shared > y.shared || (x.shared == y.shared && (x.n < y.n || (x.n == y.n && x.o < y.o))); });
         std::vector<bool> oldTaken (old.size(), false), gotId (fresh.size(), false), gotEdit (fresh.size(), false);
@@ -1728,6 +1764,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityT
             {
                 Note& nt = fresh[pr.n];
                 gotEdit[pr.n] = true;
+                takeToolEdits (nt, o);
                 nt.state = o.state; nt.modScale = o.modScale; nt.driftScale = o.driftScale;
                 nt.editedPitch = o.editedPitch + o.driftScale * (nt.originalCentre - o.originalCentre);
             }
@@ -1750,7 +1787,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityT
             const double inter = std::min (a.end, b.end) - std::max (a.start, b.start);
             if (inter <= 0.0) continue;
             const double ov = inter / std::max (1e-6, std::min (a.length(), b.length()));
-            const float dc = std::fabs (a.originalCentre - b.originalCentre);
+            const float dc = std::fabs (a.originalCentre - detectedCentre (b));
             if (ov < cfg_.matchOverlap || dc > cfg_.matchCentre) continue;
             cands.push_back ({ ov - dc + (a.voice == b.voice ? 0.25 : 0.0), i, j });
         }
@@ -1769,6 +1806,7 @@ void NoteSession::resegmentRange (double d0, double d1, bool all, bool majorityT
         if (bestOld[i] >= 0)
         {
             const Note& o = old[(size_t) bestOld[i]];
+            takeToolEdits (nt, o);
             nt.state = o.state; nt.modScale = o.modScale; nt.driftScale = o.driftScale;
             nt.editedPitch = o.state == NoteState::Auto ? nt.originalCentre : o.editedPitch;
         }
@@ -1883,13 +1921,22 @@ bool NoteSession::resetNote (uint32_t id)
     Note* nt = find (id);
     if (nt == nullptr) return false;
     nt->state = NoteState::Auto; nt->editedPitch = nt->originalCentre; nt->modScale = nt->driftScale = 1.0f;
+    const int oct = nt->fx.octave;   // an octave fix corrects the detection: it is not an edit
+    nt->fx = NoteFx {}; nt->fx.octave = oct;
+    nt->drawn.clear();
     touch();
     return true;
 }
 
 void NoteSession::resetAll()
 {
-    for (Note& nt : notes_) { nt.state = NoteState::Auto; nt.editedPitch = nt.originalCentre; nt.modScale = nt.driftScale = 1.0f; }
+    for (Note& nt : notes_)
+    {
+        nt.state = NoteState::Auto; nt.editedPitch = nt.originalCentre; nt.modScale = nt.driftScale = 1.0f;
+        const int oct = nt.fx.octave;
+        nt.fx = NoteFx {}; nt.fx.octave = oct;
+        nt.drawn.clear();
+    }
     touch();
 }
 
@@ -2020,10 +2067,17 @@ uint32_t NoteSession::split (uint32_t id, double time)
     right.curve.assign (it, nt->curve.end());
     nt->curve.erase (it, nt->curve.end());
     nt->end = time;
+    // tool edits: the left part keeps the fade-in / transition-in, the right part the outgoing ones
+    nt->fx.fadeOut = 0.0f; nt->fx.transOut = 0.0f;
+    right.fx.fadeIn = 0.0f; right.fx.transIn = 0.0f;
     for (Note* p : { nt, &right })
     {
         analyseNoteImpl (*p, cfg_);
         if (p->state == NoteState::Auto) p->editedPitch = p->originalCentre;
+        // keep only the drawn samples that can matter for this part
+        auto& d = p->drawn;
+        d.erase (std::remove_if (d.begin(), d.end(), [p] (const PitchPoint& q) { return q.time < p->start - kDriftStep || q.time > p->end + kDriftStep; }), d.end());
+        if (d.size() < 2) d.clear();
     }
     const uint32_t rid = right.id;
     notes_.push_back (std::move (right));
@@ -2040,12 +2094,47 @@ bool NoteSession::merge (uint32_t idA, uint32_t idB)
     for (const Note& o : notes_)   // must be consecutive in their lane
         if (&o != a && &o != b && o.voice == a->voice && o.start >= a->start && o.start < b->start) return false;
     Note m = *a;
+    Note bb = *b;
+    shiftNotePitch (bb, (float) (a->fx.octave - b->fx.octave));   // one octave fix for the merged note: the earlier one's
     if (a->state == NoteState::Auto && b->state != NoteState::Auto)
     {
-        m.state = b->state; m.editedPitch = b->editedPitch; m.modScale = b->modScale; m.driftScale = b->driftScale;
+        m.state = bb.state; m.editedPitch = bb.editedPitch; m.modScale = bb.modScale; m.driftScale = bb.driftScale;
+        const int oct = m.fx.octave;
+        m.fx = bb.fx; m.fx.octave = oct;
+    }
+    m.fx.fadeOut = bb.fx.fadeOut; m.fx.transOut = bb.fx.transOut;
+    if (! bb.drawn.empty())
+    {
+        if (m.drawn.empty()) m.drawn = bb.drawn;
+        else
+        {   // both drawn: one grid from the first to the last sample, gaps interpolated
+            const double t0 = std::min (m.drawn.front().time, bb.drawn.front().time);
+            const double t1 = std::max (m.drawn.back().time, bb.drawn.back().time);
+            auto valueAt = [] (const std::vector<PitchPoint>& d, double t, float& v) {
+                if (t < d.front().time - 1e-9 || t > d.back().time + 1e-9) return false;
+                size_t k = (size_t) std::llround ((t - d.front().time) / kDriftStep);
+                if (k >= d.size()) k = d.size() - 1;
+                v = d[k].midi; return true; };
+            std::vector<PitchPoint> out;
+            const long n = std::lround ((t1 - t0) / kDriftStep) + 1;
+            for (long k = 0; k < n; ++k)
+            {
+                const double t = (double) std::llround ((t0 + (double) k * kDriftStep) / kDriftStep) * kDriftStep;
+                float v = 0.0f;
+                if (! valueAt (m.drawn, t, v) && ! valueAt (bb.drawn, t, v))
+                {   // between the two curves
+                    const PitchPoint& l = m.drawn.back().time < bb.drawn.front().time ? m.drawn.back() : bb.drawn.back();
+                    const PitchPoint& r = m.drawn.back().time < bb.drawn.front().time ? bb.drawn.front() : m.drawn.front();
+                    v = l.midi + (r.midi - l.midi) * (float) ((t - l.time) / std::max (1e-9, r.time - l.time));
+                    v = (float) std::lround (v * 256.0f) / 256.0f;
+                }
+                out.push_back ({ t, v, 0.0f });
+            }
+            m.drawn = std::move (out);
+        }
     }
     m.end = std::max (a->end, b->end);
-    m.curve.insert (m.curve.end(), b->curve.begin(), b->curve.end());
+    m.curve.insert (m.curve.end(), bb.curve.begin(), bb.curve.end());
     analyseNoteImpl (m, cfg_);
     if (m.state == NoteState::Auto) m.editedPitch = m.originalCentre;
     const uint32_t bid = b->id;
@@ -2068,8 +2157,10 @@ void NoteSession::deleteRange (double t0, double t1)
         const int64_t k0 = (int64_t) std::ceil (t0 * kWaveBinsPerSecond - 1e-6), k1 = (int64_t) std::floor (t1 * kWaveBinsPerSecond + 1e-6) - 1;
         if (k1 >= k0) writeWave (k0, k1, nullptr);
     }
+    removeCoverage (t0, t1);
     markDirty (t0, t1);
     segmentPending();
+    touchMaterial();
 }
 
 void NoteSession::clear()
@@ -2077,7 +2168,375 @@ void NoteSession::clear()
     frames_.clear(); notes_.clear();
     wave_.clear(); waveValid_ = 0; waveTakeOpen_ = false;
     dirty_ = false; takeOpen_ = false;
+    coverage_.clear(); ++coverageRevision_;
+    touchMaterial();
+}
+
+// ---------------------------------------------------------------------------------------
+//  Tool edits
+// ---------------------------------------------------------------------------------------
+Note* NoteSession::editable (uint32_t id, bool pitchEdit)
+{
+    Note* nt = find (id);
+    if (nt != nullptr && pitchEdit && nt->state == NoteState::Auto) { nt->state = NoteState::Manual; nt->editedPitch = nt->originalCentre; }
+    return nt;
+}
+
+bool NoteSession::setGainDb (uint32_t id, float db)
+{
+    if (! std::isfinite (db)) return false;
+    Note* nt = editable (id, false);
+    if (nt == nullptr) return false;
+    nt->fx.gainDb = std::clamp (db, -60.0f, 24.0f);
     touch();
+    return true;
+}
+
+bool NoteSession::setMuted (uint32_t id, bool muted)
+{
+    Note* nt = editable (id, false);
+    if (nt == nullptr) return false;
+    nt->fx.muted = muted;
+    touch();
+    return true;
+}
+
+bool NoteSession::setFades (uint32_t id, float fadeIn, float fadeOut)
+{
+    if (! std::isfinite (fadeIn) || ! std::isfinite (fadeOut)) return false;
+    Note* nt = editable (id, false);
+    if (nt == nullptr) return false;
+    const float half = (float) (0.5 * nt->length());
+    nt->fx.fadeIn = std::clamp (fadeIn, 0.0f, half);
+    nt->fx.fadeOut = std::clamp (fadeOut, 0.0f, half);
+    touch();
+    return true;
+}
+
+bool NoteSession::setFormant (uint32_t id, float semis)
+{
+    if (! std::isfinite (semis)) return false;
+    Note* nt = editable (id, false);
+    if (nt == nullptr) return false;
+    nt->fx.formantSemis = std::clamp (semis, -12.0f, 12.0f);
+    touch();
+    return true;
+}
+
+bool NoteSession::setTransition (uint32_t id, float inSec, float outSec, float shape)
+{
+    if (! std::isfinite (inSec) || ! std::isfinite (outSec) || ! std::isfinite (shape)) return false;
+    Note* nt = editable (id, true);
+    if (nt == nullptr) return false;
+    const float cap = std::min (0.5f, (float) nt->length());
+    nt->fx.transIn = std::clamp (inSec, 0.0f, cap);
+    nt->fx.transOut = std::clamp (outSec, 0.0f, cap);
+    nt->fx.transShape = std::clamp (shape, 0.0f, 1.0f);
+    touch();
+    return true;
+}
+
+bool NoteSession::setTilt (uint32_t id, float semisPerSec, double anchor)
+{
+    if (! std::isfinite (semisPerSec) || ! std::isfinite (anchor)) return false;
+    Note* nt = editable (id, true);
+    if (nt == nullptr) return false;
+    nt->fx.tilt = std::clamp (semisPerSec, -24.0f, 24.0f);
+    nt->fx.tiltAnchor = std::clamp (anchor, nt->start, nt->end);
+    touch();
+    return true;
+}
+
+bool NoteSession::setVibrato (uint32_t id, float vibRateScale, float addCents, float addRateHz)
+{
+    if (! std::isfinite (vibRateScale) || ! std::isfinite (addCents) || ! std::isfinite (addRateHz)) return false;
+    Note* nt = editable (id, true);
+    if (nt == nullptr) return false;
+    nt->fx.vibRateScale = std::clamp (vibRateScale, 0.25f, 4.0f);
+    nt->fx.addVibCents = std::clamp (addCents, 0.0f, 200.0f);
+    nt->fx.addVibRateHz = std::clamp (addRateHz, 0.5f, 12.0f);
+    touch();
+    return true;
+}
+
+bool NoteSession::drawPitch (uint32_t id, double ta, float ma, double tb, float mb)
+{
+    if (! std::isfinite (ta) || ! std::isfinite (tb) || ! std::isfinite (ma) || ! std::isfinite (mb)) return false;
+    Note* nt = find (id);
+    if (nt == nullptr) return false;
+    if (tb < ta) { std::swap (ta, tb); std::swap (ma, mb); }
+    const double lo = std::max (ta, nt->start), hi = std::min (tb, nt->end);
+    if (hi < lo) return false;
+    nt = editable (id, true);
+    ma = std::clamp (ma, -24.0f, 151.0f); mb = std::clamp (mb, -24.0f, 151.0f);
+    auto lineAt = [&] (double t) { return tb > ta ? ma + (mb - ma) * (float) ((t - ta) / (tb - ta)) : mb; };
+    // absolute grid k * kDriftStep
+    const long k0 = (long) std::floor (lo / kDriftStep + 1e-9), k1 = (long) std::ceil (hi / kDriftStep - 1e-9);
+    auto& d = nt->drawn;
+    long e0 = k0, e1 = k1;
+    if (! d.empty())
+    {
+        e0 = std::min (e0, std::lround (d.front().time / kDriftStep));
+        e1 = std::max (e1, std::lround (d.back().time / kDriftStep));
+    }
+    std::vector<PitchPoint> out;
+    out.reserve ((size_t) (e1 - e0 + 1));
+    const long dk0 = d.empty() ? 0 : std::lround (d.front().time / kDriftStep);
+    for (long k = e0; k <= e1; ++k)
+    {
+        const double t = (double) k * kDriftStep;
+        float v;
+        if (k >= k0 && k <= k1) v = lineAt (std::clamp (t, lo, hi));
+        else if (! d.empty() && k >= dk0 && k - dk0 < (long) d.size()) v = d[(size_t) (k - dk0)].midi;
+        else
+        {   // gap between the old curve and the new stroke: interpolate
+            const bool before = k < k0;
+            const double ta2 = before ? d.back().time : (double) k1 * kDriftStep;
+            const float va = before ? d.back().midi : lineAt (std::clamp ((double) k1 * kDriftStep, lo, hi));
+            const double tb2 = before ? (double) k0 * kDriftStep : d.front().time;
+            const float vb = before ? lineAt (std::clamp ((double) k0 * kDriftStep, lo, hi)) : d.front().midi;
+            v = va + (vb - va) * (float) ((t - ta2) / std::max (1e-9, tb2 - ta2));
+        }
+        out.push_back ({ t, (float) std::lround (v * 256.0f) / 256.0f, 0.0f });
+    }
+    if (out.size() < 2) out.push_back ({ out.back().time + kDriftStep, out.back().midi, 0.0f });
+    d = std::move (out);
+    touch();
+    return true;
+}
+
+bool NoteSession::clearDrawn (uint32_t id)
+{
+    Note* nt = find (id);
+    if (nt == nullptr) return false;
+    nt->drawn.clear();
+    touch();
+    return true;
+}
+
+bool NoteSession::fixOctave (uint32_t id, int semis)
+{
+    Note* nt = find (id);
+    if (nt == nullptr || (semis != 12 && semis != -12)) return false;
+    const int total = nt->fx.octave + semis;
+    if (total < -24 || total > 24) return false;
+    shiftNotePitch (*nt, (float) semis);
+    nt->fx.octave = total;
+    touch();
+    return true;
+}
+
+float NoteSession::noteLoudnessDb (const Note& n)
+{
+    double sw = 0.0, swa = 0.0;
+    for (int pass = 0; pass < 2 && sw <= 0.0; ++pass)
+        for (const PitchPoint& p : n.curve)
+        {
+            if (pass == 0 && (p.time < n.stableStart || p.time > n.stableEnd)) continue;
+            if (p.amp <= 0.0f) continue;
+            sw += 1.0; swa += (double) p.amp * (double) p.amp;
+        }
+    if (sw <= 0.0)
+        return n.peakAmp > 0.0f ? 20.0f * std::log10 (n.peakAmp) : std::numeric_limits<float>::lowest();
+    return (float) (10.0 * std::log10 (swa / sw));
+}
+
+float NoteSession::noteConfidence (const Note& n)
+{
+    if (n.curve.size() < 3 || n.length() <= 0.0) return 0.0f;
+    // coverage: voiced points vs. the expected count at the median hop
+    std::vector<double> dts;
+    for (size_t i = 1; i < n.curve.size(); ++i) dts.push_back (n.curve[i].time - n.curve[i - 1].time);
+    std::nth_element (dts.begin(), dts.begin() + (long) (dts.size() / 2), dts.end());
+    const double hop = std::max (1e-4, dts[dts.size() / 2]);
+    const double expected = (n.curve.back().time - n.curve.front().time) / hop + 1.0;
+    const double cov = std::min (1.0, (double) n.curve.size() / std::max (1.0, expected));
+    // smoothness: median absolute second difference (jitter) in semitones
+    std::vector<float> d2;
+    for (size_t i = 2; i < n.curve.size(); ++i)
+        d2.push_back (std::fabs (n.curve[i].midi - 2.0f * n.curve[i - 1].midi + n.curve[i - 2].midi));
+    std::nth_element (d2.begin(), d2.begin() + (long) (d2.size() / 2), d2.end());
+    const double jit = d2[d2.size() / 2];
+    const double smooth = 1.0 / (1.0 + std::pow (jit / 0.08, 2.0));
+    return (float) std::clamp (cov * smooth, 0.0, 1.0);
+}
+
+int NoteSession::levelNotes (const std::vector<uint32_t>& ids, float amount)
+{
+    if (! std::isfinite (amount)) return 0;
+    amount = std::clamp (amount, 0.0f, 1.0f);
+    std::vector<std::pair<Note*, float>> ns;
+    double sum = 0.0;
+    for (uint32_t id : ids)
+        if (Note* nt = find (id))
+        {
+            const float l = noteLoudnessDb (*nt);
+            if (l <= -200.0f || nt->fx.muted) continue;
+            ns.push_back ({ nt, l + nt->fx.gainDb });
+            sum += l + nt->fx.gainDb;
+        }
+    if (ns.size() < 2 || amount <= 0.0f) return 0;
+    const float target = (float) (sum / (double) ns.size());
+    for (auto& [nt, cur] : ns) nt->fx.gainDb = std::clamp (nt->fx.gainDb + amount * (target - cur), -60.0f, 24.0f);
+    touch();
+    return (int) ns.size();
+}
+
+// ---------------------------------------------------------------------------------------
+//  Undo / redo state
+// ---------------------------------------------------------------------------------------
+EditState NoteSession::editState() const
+{
+    EditState st;
+    st.notes = notes_;
+    st.nextId = nextId_;
+    st.detail = cfg_.detail;
+    return st;
+}
+
+void NoteSession::restoreEditState (const EditState& st)
+{
+    notes_ = st.notes;
+    nextId_ = std::max (nextId_, st.nextId);
+    cfg_.detail = st.detail;
+    sortNotes();
+    touch();
+}
+
+// ---------------------------------------------------------------------------------------
+//  Coverage, shifting, imports
+// ---------------------------------------------------------------------------------------
+void NoteSession::addCoverage (double t0, double t1)
+{
+    if (! (t1 > t0) || ! std::isfinite (t0) || ! std::isfinite (t1)) return;
+    coverage_.push_back ({ t0, t1 });
+    std::sort (coverage_.begin(), coverage_.end());
+    std::vector<std::pair<double, double>> m;
+    for (const auto& c : coverage_)
+        if (! m.empty() && c.first <= m.back().second) m.back().second = std::max (m.back().second, c.second);
+        else m.push_back (c);
+    coverage_ = std::move (m);
+    ++coverageRevision_;
+}
+
+void NoteSession::removeCoverage (double t0, double t1)
+{
+    if (! (t1 > t0)) return;
+    std::vector<std::pair<double, double>> m;
+    for (const auto& c : coverage_)
+    {
+        if (c.second <= t0 || c.first >= t1) { m.push_back (c); continue; }
+        if (c.first < t0) m.push_back ({ c.first, t0 });
+        if (c.second > t1) m.push_back ({ t1, c.second });
+    }
+    coverage_ = std::move (m);
+    ++coverageRevision_;
+}
+
+bool NoteSession::isCovered (double t) const
+{
+    auto it = std::upper_bound (coverage_.begin(), coverage_.end(), t, [] (double x, const std::pair<double, double>& c) { return x < c.first; });
+    if (it == coverage_.begin()) return false;
+    --it;
+    return t >= it->first && t < it->second;
+}
+
+void NoteSession::shiftRange (double t0, double t1, double delta)
+{
+    if (! (t1 >= t0) || ! std::isfinite (delta) || delta == 0.0) return;
+    const double d0 = t0 + delta, d1 = t1 + delta;
+    // frames: take the source, drop source + destination, insert shifted
+    std::vector<CaptureFrame> moved;
+    {
+        const size_t a = firstFrameAtOrAfter (t0);
+        size_t b = a;
+        while (b < frames_.size() && frames_[b].time <= t1) ++b;
+        moved.assign (frames_.begin() + (long) a, frames_.begin() + (long) b);
+        frames_.erase (frames_.begin() + (long) a, frames_.begin() + (long) b);
+        const size_t c = firstFrameAtOrAfter (d0);
+        size_t e = c;
+        while (e < frames_.size() && frames_[e].time <= d1) ++e;
+        frames_.erase (frames_.begin() + (long) c, frames_.begin() + (long) e);
+        for (CaptureFrame& f : moved) f.time = quantTime (f.time + delta);
+        const size_t at = firstFrameAtOrAfter (moved.empty() ? d0 : moved.front().time);
+        frames_.insert (frames_.begin() + (long) at, moved.begin(), moved.end());
+    }
+    // waveform: bins whose start lies in the source range, moved by a whole number of ms
+    {
+        const int64_t k0 = (int64_t) std::ceil (t0 * kWaveBinsPerSecond - 1e-6), k1 = (int64_t) std::floor (t1 * kWaveBinsPerSecond + 1e-6);
+        const int64_t dk = (int64_t) std::llround (delta * kWaveBinsPerSecond);
+        if (k1 >= k0)
+        {
+            std::vector<int8_t> codes ((size_t) (2 * (k1 - k0 + 1)));
+            for (int64_t k = k0; k <= k1; ++k)
+            {
+                const int64_t ci = floorDiv (k, kChunk);
+                const int i = (int) (k - ci * kChunk);
+                auto it = wave_.find (ci);
+                codes[(size_t) (2 * (k - k0))]     = it == wave_.end() ? (int8_t) 127 : it->second.v[(size_t) (2 * i)];
+                codes[(size_t) (2 * (k - k0) + 1)] = it == wave_.end() ? (int8_t) -127 : it->second.v[(size_t) (2 * i + 1)];
+            }
+            writeWave (k0, k1, nullptr);
+            writeWave (k0 + dk, k1 + dk, codes.data());
+        }
+    }
+    // notes: those starting in the source move; those starting in the destination are dropped
+    std::vector<Note> keep, move;
+    for (Note& nt : notes_)
+    {
+        if (nt.start >= t0 && nt.start <= t1) move.push_back (std::move (nt));
+        else if (nt.start >= d0 && nt.start <= d1) continue;
+        else keep.push_back (std::move (nt));
+    }
+    for (Note& nt : move)
+    {
+        nt.start += delta; nt.end += delta; nt.stableStart += delta; nt.stableEnd += delta;
+        for (PitchPoint& p : nt.curve) p.time = quantTime (p.time + delta);
+        for (PitchPoint& p : nt.drift) p.time += delta;
+        const long dk = std::lround (delta / kDriftStep);   // drawn curves stay on the absolute 10 ms grid
+        for (PitchPoint& p : nt.drawn) p.time = (double) (std::lround (p.time / kDriftStep) + dk) * kDriftStep;
+        nt.fx.tiltAnchor += delta;
+        keep.push_back (std::move (nt));
+    }
+    notes_ = std::move (keep);
+    sortNotes();
+    // coverage
+    std::vector<std::pair<double, double>> cov;
+    for (const auto& c : coverage_)
+    {
+        const double a = std::max (c.first, t0), b = std::min (c.second, t1);
+        if (b > a) cov.push_back ({ a + delta, b + delta });
+    }
+    removeCoverage (t0, t1);
+    removeCoverage (d0, d1);
+    for (const auto& c : cov) addCoverage (c.first, c.second);
+    takeOpen_ = false; waveTakeOpen_ = false;
+    touchMaterial();
+}
+
+void NoteSession::importMaterial (double t0, double t1, const std::vector<CaptureFrame>& in, const std::vector<WaveBin>& bins)
+{
+    if (! (t1 >= t0)) return;
+    endTake();
+    // clear the range first so frames of a previous take there do not survive between new ones
+    {
+        const size_t a = firstFrameAtOrAfter (t0);
+        size_t b = a;
+        while (b < frames_.size() && frames_[b].time <= t1) ++b;
+        bool voicedOld = false;
+        for (size_t k = a; k < b; ++k) if (frames_[k].count > 0) { voicedOld = true; break; }
+        frames_.erase (frames_.begin() + (long) a, frames_.begin() + (long) b);
+        if (voicedOld) markDirty (t0, t1);
+        const int64_t k0 = (int64_t) std::ceil (t0 * kWaveBinsPerSecond - 1e-6), k1 = (int64_t) std::floor (t1 * kWaveBinsPerSecond + 1e-6) - 1;
+        if (k1 >= k0) writeWave (k0, k1, nullptr);
+    }
+    if (! in.empty()) addFrames (in.data(), in.size());
+    endTake();
+    if (! bins.empty()) addWaveform (bins.data(), bins.size());
+    endTake();
+    addCoverage (t0, t1);
+    markDirty (t0, t1);
+    segmentPending();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2094,7 +2553,16 @@ void NoteSession::clear()
 //     level codes (min, max)
 //   | u8 dirty, f64 d0, f64 d1
 //  v3: v2 followed by f32 detail (0..1, the note separation detail the notes were made with).
+//  v4: v3 followed by the tool edits and the capture coverage:
+//   | var nFx | per edited note: var noteIndex (ascending, into the note list above), f32 gainDb,
+//     u8 flags (bit 0 muted), f32 fadeIn, f32 fadeOut, f32 formant, f32 transIn, f32 transOut,
+//     f32 transShape, f32 tilt, f64 tiltAnchor, f32 vibRateScale, f32 addVibCents, f32 addVibRateHz,
+//     svar octave, var nDrawn, [svar firstGridIndex (time / 10 ms), nDrawn x svar dPitch (1/256)]
+//   | var nCoverage | per range: f64 t0, f64 t1
+//   With an octave fix the note's curve points refer to frames at (point pitch - octave); centre,
+//   edited pitch and drift are stored octave-corrected.
 //  v2 sessions load with the default detail (SegmentationConfig::detail), notes as stored.
+//  v1..v3 load without tool edits and without coverage.
 //  v1: frames without ampCode; notes: id, voice, start, end, centre, edited, f32 flatten,
 //  state, points; no waveform. Loaded with modScale = driftScale = 1 - flatten and the
 //  analysis recomputed.
@@ -2149,7 +2617,7 @@ std::string NoteSession::serialize() const
                 size_t k = idx;
                 for (; k < frames_.size() && frames_[k].time == p.time && slot < 0; ++k)
                     for (int sl = 0; sl < frames_[k].count; ++sl)
-                        if (frames_[k].midi[sl] == p.midi && frames_[k].amp[sl] == p.amp) { slot = sl; break; }
+                        if (frames_[k].midi[sl] == p.midi - (float) nt.fx.octave && frames_[k].amp[sl] == p.amp) { slot = sl; break; }
                 if (slot < 0) { refs.clear(); break; } // invariant broken: drop the curve rather than corrupt
                 --k;
                 refs.push_back (((uint64_t) (k - prev) << 3) | (uint64_t) slot);
@@ -2197,6 +2665,35 @@ std::string NoteSession::serialize() const
     }
     w.u8 (0); w.f64 (0.0); w.f64 (0.0);
     w.f32 (cfg_.detail);
+    // v4: tool edits + coverage
+    {
+        size_t nFx = 0;
+        for (const Note& nt : notes_) if (! nt.fx.isDefault() || ! nt.drawn.empty()) ++nFx;
+        w.var (nFx);
+        for (size_t i = 0; i < notes_.size(); ++i)
+        {
+            const Note& nt = notes_[i];
+            if (nt.fx.isDefault() && nt.drawn.empty()) continue;
+            const NoteFx& fx = nt.fx;
+            w.var (i);
+            w.f32 (fx.gainDb); w.u8 (fx.muted ? 1 : 0); w.f32 (fx.fadeIn); w.f32 (fx.fadeOut); w.f32 (fx.formantSemis);
+            w.f32 (fx.transIn); w.f32 (fx.transOut); w.f32 (fx.transShape); w.f32 (fx.tilt); w.f64 (fx.tiltAnchor);
+            w.f32 (fx.vibRateScale); w.f32 (fx.addVibCents); w.f32 (fx.addVibRateHz); w.svar (fx.octave);
+            w.var (nt.drawn.size());
+            if (! nt.drawn.empty())
+            {
+                w.svar (std::llround (nt.drawn.front().time / kDriftStep));
+                int32_t pq = 0;
+                for (const PitchPoint& d : nt.drawn)
+                {
+                    const int32_t q = (int32_t) std::lround (d.midi * 256.0f);
+                    w.svar ((int64_t) q - pq); pq = q;
+                }
+            }
+        }
+        w.var (coverage_.size());
+        for (const auto& c : coverage_) { w.f64 (c.first); w.f64 (c.second); }
+    }
     return std::move (w.s);
 }
 
@@ -2205,7 +2702,7 @@ bool NoteSession::deserialize (const std::string& data)
     Reader r { (const unsigned char*) data.data(), (const unsigned char*) data.data() + data.size() };
     for (char c : kMagic) if (r.u8() != (uint8_t) c) return false;
     const uint8_t ver = r.u8();
-    if ((ver < 1 || ver > 3) || ! r.ok) return false;
+    if ((ver < 1 || ver > 4) || ! r.ok) return false;
     const bool v2 = ver >= 2;   // v3 = v2 + detail
     const uint64_t nF = r.var();
     if (! r.ok || nF > data.size()) return false;
@@ -2325,6 +2822,55 @@ bool NoteSession::deserialize (const std::string& data)
         detail = r.f32();
         if (! (detail >= 0.0f && detail <= 1.0f)) return false;
     }
+    std::vector<std::pair<double, double>> cov;
+    if (ver >= 4)
+    {
+        const uint64_t nFx = r.var();
+        if (! r.ok || nFx > nts.size()) return false;
+        uint64_t prevIdx = 0;
+        for (uint64_t q = 0; q < nFx; ++q)
+        {
+            const uint64_t idx = r.var();
+            if (! r.ok || idx >= nts.size() || (q > 0 && idx <= prevIdx)) return false;
+            prevIdx = idx;
+            Note& nt = nts[(size_t) idx];
+            NoteFx& fx = nt.fx;
+            fx.gainDb = r.f32(); fx.muted = (r.u8() & 1) != 0; fx.fadeIn = r.f32(); fx.fadeOut = r.f32(); fx.formantSemis = r.f32();
+            fx.transIn = r.f32(); fx.transOut = r.f32(); fx.transShape = r.f32(); fx.tilt = r.f32(); fx.tiltAnchor = r.f64();
+            fx.vibRateScale = r.f32(); fx.addVibCents = r.f32(); fx.addVibRateHz = r.f32();
+            const int64_t oct = r.svar();
+            if (! r.ok || oct < -24 || oct > 24 || oct % 12 != 0) return false;
+            fx.octave = (int) oct;
+            for (float x : { fx.gainDb, fx.fadeIn, fx.fadeOut, fx.formantSemis, fx.transIn, fx.transOut, fx.transShape, fx.tilt,
+                             fx.vibRateScale, fx.addVibCents, fx.addVibRateHz })
+                if (! std::isfinite (x)) return false;
+            if (! std::isfinite (fx.tiltAnchor) || fx.fadeIn < 0.0f || fx.fadeOut < 0.0f || fx.transIn < 0.0f || fx.transOut < 0.0f
+                || fx.vibRateScale <= 0.0f || fx.addVibCents < 0.0f || fx.addVibRateHz <= 0.0f) return false;
+            const uint64_t nd = r.var();
+            if (! r.ok || nd > data.size() || nd == 1) return false;
+            if (nd > 0)
+            {
+                const int64_t k0 = r.svar();
+                int32_t pq = 0;
+                nt.drawn.reserve ((size_t) nd);
+                for (uint64_t k = 0; k < nd; ++k)
+                {
+                    pq = (int32_t) (pq + r.svar());
+                    nt.drawn.push_back ({ (double) (k0 + (int64_t) k) * kDriftStep, (float) pq / 256.0f, 0.0f });
+                }
+            }
+            // curve points were rebuilt from the (detected) frames: back into the corrected domain
+            if (fx.octave != 0) for (PitchPoint& p : nt.curve) p.midi += (float) fx.octave;
+        }
+        const uint64_t nc = r.var();
+        if (! r.ok || nc > data.size()) return false;
+        for (uint64_t k = 0; k < nc; ++k)
+        {
+            const double a = r.f64(), b = r.f64();
+            if (! r.ok || ! std::isfinite (a) || ! std::isfinite (b) || ! (b > a) || (! cov.empty() && a < cov.back().second)) return false;
+            cov.push_back ({ a, b });
+        }
+    }
     if (! r.ok) return false;
     {
         std::vector<uint32_t> ids;
@@ -2340,8 +2886,26 @@ bool NoteSession::deserialize (const std::string& data)
     takeOpen_ = false;
     wave_.clear(); waveValid_ = 0; waveTakeOpen_ = false;
     for (const Run& rn : runs) writeWave (rn.k0, rn.k0 + (int64_t) rn.n - 1, (const int8_t*) data.data() + rn.off);
+    if (ver < 4)
+    {   // older sessions: everything captured counts as covered (voiced frames +- 0.1 s)
+        cov.clear();
+        double a = 0.0, b = -1.0;
+        for (const CaptureFrame& f : frames_)
+        {
+            if (f.count == 0) continue;
+            if (b >= a && f.time - b <= 0.25) { b = f.time; continue; }
+            if (b >= a) cov.push_back ({ a - 0.1, b + 0.1 });
+            a = b = f.time;
+        }
+        if (b >= a) cov.push_back ({ a - 0.1, b + 0.1 });
+        std::vector<std::pair<double, double>> m;
+        for (const auto& c : cov) if (! m.empty() && c.first <= m.back().second) m.back().second = c.second; else m.push_back (c);
+        cov = std::move (m);
+    }
+    coverage_ = std::move (cov);
+    ++coverageRevision_;
     sortNotes();
-    touch();
+    touchMaterial();
     return true;
 }
 
@@ -2353,7 +2917,7 @@ std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
     auto t = std::make_unique<OverrideTable>();
     t->version = tableVersion_ + 1;
     bool anyEdit = false;
-    for (const Note& nt : notes_) if (nt.state != NoteState::Auto) { anyEdit = true; break; }
+    for (const Note& nt : notes_) if (nt.state != NoteState::Auto || nt.fx.hasLevelEdits()) { anyEdit = true; break; }
     if (! anyEdit) { t->segStart.push_back (0); return t; }
 
     // all notes go in: an unedited note that is closer to the detected pitch must win the
@@ -2366,14 +2930,22 @@ std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
     {
         const Note& nt = notes_[i];
         OverrideEntry e;
-        e.centre = nt.originalCentre; e.edited = nt.editedPitch; e.state = nt.state;
+        e.centre = detectedCentre (nt); e.centreTrue = nt.originalCentre; e.edited = nt.editedPitch; e.state = nt.state;
         e.modScale = nt.modScale; e.driftScale = nt.driftScale;
+        e.span = nt.span(); e.fx = nt.fx;
         if (nt.state == NoteState::Manual && ! nt.drift.empty())
         {
             e.driftOff = (uint32_t) t->driftPool.size();
             e.driftCount = (uint32_t) nt.drift.size();
             e.driftT0 = nt.drift.front().time;
             for (const PitchPoint& d : nt.drift) t->driftPool.push_back (d.midi);
+        }
+        if (nt.state == NoteState::Manual && nt.drawn.size() >= 2)
+        {
+            e.drawnOff = (uint32_t) t->drawnPool.size();
+            e.drawnCount = (uint32_t) nt.drawn.size();
+            e.drawnT0 = nt.drawn.front().time;
+            for (const PitchPoint& d : nt.drawn) t->drawnPool.push_back (d.midi);
         }
         dev.clear();
         for (const PitchPoint& p : nt.curve) dev.push_back (std::fabs (p.midi - nt.originalCentre));
