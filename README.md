@@ -158,7 +158,7 @@ The third row of the AUTO-TUNE tab switches between **VIBRATO** (Create Vibrato)
 
 Every control is a normal plugin parameter, so it can be automated in your DAW.
 
-**MIDI Learn:** right-click any knob, switch or menu on the AUTO-TUNE or HARMONY tab and choose **MIDI Learn**, then move a knob or fader on your MIDI controller. The control's name shows the CC number it's mapped to. **Clear MIDI** removes the mapping. Mappings are saved with the project.
+**MIDI Learn:** right-click any knob, switch or menu on the AUTO-TUNE, HARMONY or CHARACTER tab and choose **MIDI Learn**, then move a knob or fader on your MIDI controller. The control's name shows the CC number it's mapped to. **Clear MIDI** removes the mapping. Mappings are saved with the project.
 
 ## Harmony
 
@@ -175,6 +175,22 @@ The **HARMONY** tab adds up to 4 harmony voices and up to 8 doubles, all made fr
 | Harmony Mix | 0 to 100%. Level of the whole harmony and doubles stack. |
 
 The plugin reports its latency to your DAW, so your tracks stay in time.
+
+## Character
+
+The **CHARACTER** tab changes how the voice sounds, not which notes it sings. It's classic signal processing (no AI models), runs in real time and adds no latency. There are two sets of controls: **LEAD** for the auto-tuned lead vocal, and **STACK** for the harmonies and doubles together, so the doubles can sound like a different singer. Everything is off by default, and at the defaults the plugin's output is exactly the same as without this feature.
+
+| Control | What it does |
+|---|---|
+| Preset | Off, Natural, Deeper, Younger, Airy, Gritty, Child, Giant, Robot. Choosing a preset sets the knobs below; you can then adjust them, and the preset name shows **(edited)**. A project or scene keeps your adjusted values. |
+| Gender | −100 to +100. Moves the formants (the vowel colour) by up to 6 semitones: down for a deeper, bigger voice, up for a lighter, younger one. The pitch doesn't change. Breaths and "s" sounds are left alone. |
+| Age / Brightness | −100 to +100. Tilts the tone by up to 3 dB per octave around 1 kHz: darker and older, or brighter and younger. |
+| Breathiness | 0 to 100%. Adds air shaped by the voice itself, only on sung notes. Breaths, consonants and silence are left untouched, using the same voiced / breath / sibilant detection as Breath Protect. |
+| Grit / Growl | 0 to 100%. Roughness locked to the sung pitch, with an undertone an octave below it, like vocal fry or a growl. On the stack, every voice gets its own growl at its own pitch. |
+| Throat / Nasal | 0 to 100%. A resonance at 1 kHz, up to +12 dB, for a nasal or "throaty" colour. This is a different control from the Throat knob on the AUTO-TUNE tab. |
+| Width (stack only) | 0 to 200%. Stereo width of the harmonies and doubles: 0% is mono, 100% leaves it as it is, 200% is twice as wide. |
+
+The lead's character also applies to note playback in the Note Editor and to RENDER and the exports. Every control is a normal plugin parameter, so it can be automated in your DAW.
 
 ## MIDI targets in your DAW
 - **FL Studio:** In the plugin wrapper settings, set a MIDI input port, then route a MIDI Out channel to that port.
@@ -200,7 +216,7 @@ cmake --build build --config Release
 
 The plugins end up in `build/PolyTune_artefacts/Release/`. To install them, copy `PolyTune.vst3` to `C:\Program Files\Common Files\VST3` on Windows or to `~/Library/Audio/Plug-Ins/VST3` on macOS, and copy `PolyTune.component` to `~/Library/Audio/Plug-Ins/Components`.
 
-The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process, and `PolyTuneTimelineHostTest` for timing edits, RENDER HQ, tracking, clip follow, lock to beats, takes and their UI).
+The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process, and `PolyTuneTimelineHostTest` for timing edits, RENDER HQ, tracking, clip follow, lock to beats, takes and their UI). `PolyTuneLiveHostTest` also covers the CHARACTER tab. Run it with `POLYTUNE_CHARACTER_DUMP=<folder>` to save the plugin's default output for a set of scenarios. A later build run with `POLYTUNE_CHARACTER_REF=<folder>` then checks that its default output is bit-identical to that saved output.
 
 GitHub Actions (`.github/workflows/build.yml`) builds Windows and macOS on every push. You can download the results from the run's Artifacts.
 
