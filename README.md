@@ -11,27 +11,48 @@ A free, real-time auto-tune plugin (VST3 for Windows and macOS, AU and Standalon
 
 Click **NOTE EDITOR** at the top right.
 
-1. Press **CAPTURE** and play your track (or a section of it) in the DAW. PolyTune listens and draws every note as a blob, chords included: each voice gets its own colour. Recording a section again replaces just that section.
-2. Listen inside PolyTune (with your DAW stopped). PolyTune keeps the audio it heard while capturing, so:
-   - **Click a note** to hear it. Keep the mouse held and it loops, so you hear the note change live while you drag it up or down, or change its vibrato or drift. **HEAR NOTES** turns this on or off.
-   - **Click the time ruler** to place PolyTune's own playhead (the triangle), then press **PLAY** or the space bar to play from there with all your edits and the auto-tune. Click the ruler again while playing to jump.
-   - The playhead follows Ableton: move Ableton's cursor while stopped and PolyTune's playhead snaps there and the view jumps to it. While anything plays, the view scrolls along in real time (FOLLOW). Scrolling by hand pauses following until the next play or ruler click. Ruler clicks snap to note starts and ends (hold Alt to place it freely).
-   - The audio is kept for this session only, not saved in the project. After reopening a project, capture the section again to hear it here.
-3. Edit the notes. The auto-tune keeps running on everything you **don't** touch, and the notes you edit override it:
-   - **Drag a note up or down** to move it. It lands on scale notes (DRAG: SCALE on) or on any semitone (off), or hold **Alt** for fine, unsnapped moves. You can move a note out of the key on purpose.
-   - **Up/Down arrows** move a semitone; **Shift+Up/Down** move an octave.
-   - **FLATTEN** removes drift and vibrato: 0% keeps the natural movement, 100% makes the note dead straight.
-   - **BYPASS (B)** leaves a note exactly as sung, with no auto-tune at all.
-   - **SNAP TO SCALE (S)** puts the centre of every selected note on the nearest note of the key/scale, keeping the natural vibrato and drift. Select a section by dragging over empty space (or **SELECT ALL**, or select nothing to do every note), snap it, then fine-tune any note by hand with Alt+drag or the PITCH CENTER tool.
-   - **Double-click** a note to split it, and **MERGE (M)** joins selected notes back together.
-   - **RESET (Delete)** hands a note back to the auto-tune.
-   - With nothing selected, the buttons act on every note.
-   - **NOTE DETAIL** sets how finely the performance is split into notes. Higher values give every section that sits flat or sharp, and every new syllable, its own note. Your edits are kept when you change it.
-   - **CORRECT PITCH** (Melodyne's macro): set CENTER (how far each note's centre moves onto its scale note) and DRIFT (how much slow wander is removed, vibrato kept), then press APPLY CORRECTION.
-   - The pitch line runs continuously through every note and the transitions between them: white over the steady part of a note, orange where the pitch is moving (scoops, falls, transitions). Where you've edited a note, a faint grey line shows what was originally sung.
-4. **EDITS ON/OFF** lets you A/B your manual edits against plain auto-tune. **NOTE TRANSITION** sets how quickly edited notes glide into their new pitch.
+1. Get the notes in. There are three ways, and you can mix them:
+   - **AUTO** (AUTO CAPTURE, on by default): just play your track in the DAW. Every section that has no notes yet is captured by itself. Sections you've already captured, imported or edited are never overwritten when you play them again, so your edits are safe.
+   - **CAPTURE** (re-capture): while it's on, everything the DAW plays is recorded again and **replaces** the notes there. Edits carry over to the new notes where they match. Use it after you've re-recorded a take.
+   - **IMPORT AUDIO**: drop a WAV, AIFF, FLAC or MP3 file on the editor, or press IMPORT AUDIO. PolyTune analyses the whole file in the background at full speed (a progress bar shows how far it's got) with the same detection it uses live. The notes appear without you playing anything, and you can hear them in PolyTune straight away. Where the file goes is set in the inspector under IMPORT AUDIO:
+     - **at the DAW cursor** (default): **put Ableton's cursor at the start of the clip before you drop the file**, or
+     - **at 0:00**, plus an **OFFSET** in ms.
+     - **AUTO-ALIGN** (on by default): the first time the DAW plays over the imported section, PolyTune compares what it hears with the file and moves the notes, edits and audio to where the clip really is (to within a fraction of a millisecond). **NUDGE −10 / +10 ms** moves the last import by hand.
+   PolyTune draws every note as a blob, chords included: each voice gets its own colour.
+2. Listen inside PolyTune (with your DAW stopped). PolyTune keeps the audio it captured or imported, so:
+   - **Click a note** to hear it. Keep the mouse held and it loops, so you hear the note change live while you edit it. **HEAR NOTES** turns this on or off.
+   - **Click the time ruler** to place PolyTune's own playhead (the triangle), then press **PLAY** or the space bar to play from there with all your edits and the auto-tune.
+   - The playhead follows Ableton: move Ableton's cursor while stopped and PolyTune's playhead snaps there. While anything plays, the view scrolls along (FOLLOW). Ruler clicks snap to note starts and ends (hold Alt to place it freely).
+   - **The audio is saved with your project**: when the DAW saves, the audio goes into a compressed (lossless FLAC) file next to PolyTune's settings and comes back in the background when you reopen the project. See *Saved audio* below.
+3. Edit the notes with the **tool box** (keys **1**-**9**, **0**). Click a note to select it, drag with the tool, double-click for the tool's default. The auto-tune keeps running on every note you **don't** touch.
+   - **MAIN (1)**: drag notes up or down. They land on scale notes (DRAG: SCALE on) or any semitone (off); hold **Alt** for fine moves. **Up/Down** = a semitone, **Shift+Up/Down** = an octave. Double-click centres the note.
+   - **CENTER (2)**: unsnapped, fine centring. Double-click centres the note.
+   - **MOD (3)** / **DRIFT (4)**: drag up/down to scale the vibrato or the slow drift (0-200%). Double-click removes it.
+   - **SPLIT (5)**: click inside a note to split it there. **MERGE (M)** joins selected notes.
+   - **AMP (6)**: drag up/down to change the note's volume (1 dB per 4 px, Shift = fine). Double-click mutes / unmutes. The blob gets taller or smaller with the volume, and a muted note is drawn dashed.
+   - **FORMANT (7)**: drag up/down to move the note's formants (1 semitone per 20 px) without changing its pitch. A purple beam over the note shows the shift. Double-click resets it.
+   - **TRANS (8)**: drag the left half of a note sideways to set how long it takes to glide in from the sung pitch, the right half for how it leaves; drag up/down for the shape (smooth S-curve to fast start). Double-click resets it.
+   - **DRAW (9)**: draw the pitch you want over a note with the mouse. Alt+click or double-click clears the drawing.
+   - **TILT (0)**: grab one end of a note and drag up/down to slant it around the other end. Double-click resets it. **T** (or STRAIGHTEN) makes a note dead straight: drift and tilt to 0, vibrato kept.
+   - **BYPASS (B)** leaves a note exactly as sung. **SNAP TO SCALE (S)** puts every selected note's centre on the nearest scale note, keeping vibrato and drift. **RESET (Delete)** hands a note back to the auto-tune. With nothing selected, the buttons and the inspector act on every note.
+   - **Undo / redo everything**: **Ctrl/Cmd+Z**, **Shift+Ctrl/Cmd+Z** or **Ctrl+Y**, or the **UNDO** / **REDO** buttons. A whole drag (or a whole slider move) is one step. CLEAR ALL can't be undone, and capturing or importing new material over the notes starts a new history.
+4. The **inspector** on the right shows the selected note (its confidence, and whether its octave was fixed) and all its settings:
+   - **NOTE**: **OCT − / OCT +** (FIX OCTAVE) when the tracker heard a note an octave off. A low confidence ("?" on the note) is a hint to check it.
+   - **PITCH**: modulation, drift and tilt. **VIBRATO**: the note's own vibrato at another speed (RATE), or a synthetic vibrato added on top (ADD DEPTH / ADD RATE).
+   - **TRANSITION**: per-note IN / OUT times and SHAPE. ALL NOTES is the global Note Transition (how fast edited notes glide to their new pitch).
+   - **LEVEL**: GAIN, FADE IN / FADE OUT, MUTE, and **LEVELING** (evens out the loudness of the selected notes by the amount set).
+   - **FORMANT**, CLEAR DRAWN PITCH, **NOTE DETAIL** (how finely the performance is split into notes; edits are kept) and **CORRECT PITCH** (Melodyne's macro: CENTER and DRIFT amounts, then APPLY CORRECTION).
+   - **OFF-PITCH REPORT**: FIND selects the N notes furthest from their target; **NEXT (N)** jumps to them one by one; COLOURS tints every note from green (in tune) to red (30 cents or more off).
+5. **Export** (EXPORT menu, or drag a tile from the inspector straight into Ableton or onto the desktop). Each works on the selected notes, or all notes if none are selected:
+   - **MIDI**: the notes as a .mid file at the DAW's tempo, one channel per voice, velocity from the note's loudness and gain, optionally with pitch bend (±2 semitones) that follows the sung or edited pitch. Muted notes are left out.
+   - **NOTES** / **PHRASES**: one WAV per note, or per phrase (notes less than 0.3 s apart), rendered with your edits and the auto-tune.
+   - **RENDER**: the selected section as one WAV, with edits and auto-tune.
+   Clicking a tile saves into *Documents/PolyTune Exports*. The EXPORT menu has *Save As* versions.
+6. **EDITS ON/OFF** lets you A/B your edits against plain auto-tune.
 
-Edits are saved with your DAW project. Corrections are applied live during playback (no audio is rendered or stored), so you can keep changing the auto-tune settings afterwards. Because edits are tied to the song timeline, capture and edit with the plugin on the same track and at the same position you'll play back from.
+Edits are saved with your DAW project. Corrections are applied live during playback, so you can keep changing the auto-tune settings afterwards. Edits are tied to the song timeline, so edit with the plugin on the same track and at the same position you'll play back from.
+
+**Saved audio.** The audio PolyTune keeps is saved as `<id>.flac` plus a small `<id>.json` index in the PolyTune audio folder (`~/Library/PolyTune/Audio` on macOS, `%APPDATA%\PolyTune\Audio` on Windows, `~/.config/PolyTune/Audio` on Linux). The project only stores the id. Every save that has new audio writes a new file and never changes an old one, so duplicated tracks, "Save As" copies and older versions of the project keep their own audio. Files from old saves are not deleted automatically. If you move a project to another computer, copy its files from that folder too, otherwise the notes and edits still load but there is nothing to listen to in PolyTune until the section is played again.
 
 Zoom and scroll: use the mouse wheel to scroll pitch, Shift+wheel to scroll time, Ctrl/Cmd+wheel to zoom time and Alt+wheel to zoom pitch. **FIT** shows everything, and **FOLLOW** keeps the playhead in view.
 

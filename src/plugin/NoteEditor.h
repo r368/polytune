@@ -2,16 +2,20 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <set>
 #include "PluginProcessor.h"
+#include "notes/EditHistory.h"
+#include "notes/NoteTools.h"
 
 // Melodyne-style note view over the captured performance:
-//  - every note is a blob shaped by its waveform / loudness,
+//  - every note is a blob shaped by its waveform / loudness (height follows the note's gain),
 //  - a solid pitch-center line marks the stable "main" part of the note,
 //  - the squiggly pitch curve shows scoops, falls, vibrato and drift.
 // Edited notes override the auto-tune at playback; untouched notes stay auto-tuned.
+// Every edit is undoable (Ctrl/Cmd+Z, Shift+Ctrl/Cmd+Z or Ctrl+Y).
 class PianoRoll : public juce::Component, private juce::Timer
 {
 public:
-    enum class Tool { Main, Center, Modulation, Drift, Split };
+    // Tool box (keys 1-9, 0 in this order).
+    enum class Tool { Main, Center, Modulation, Drift, Split, Amplitude, Formant, Transition, Draw, Tilt };
 
     explicit PianoRoll (PolyTuneProcessor& p);
 
@@ -25,7 +29,8 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
 
-    // Actions (used by the toolbar too). With nothing selected they act on every note.
+    // Actions (used by the toolbar and the inspector too). With nothing selected they act on every
+    // note. Each one is a single undo step (or part of the gesture opened with beginGesture()).
     void transposeSelection (float semis);
     void centerSelection();            // Pitch Center: put each note's flat line exactly on its (scale) note
     void snapSelectionToScale();       // SNAP TO SCALE button: always to the key/scale, vibrato and drift kept
@@ -39,6 +44,40 @@ public:
     void zoomToFit();
     void setDetail (float detail01);                                   // re-split notes, edits kept
     void correctPitchMacro (float centreAmount, float driftAmount);    // Melodyne "Correct Pitch"
+    // tool edits
+    void setGainSelection (float db);
+    void setMutedSelection (bool muted);
+    void setFadesSelection (float inSec, float outSec);
+    void setFormantSelection (float semis);
+    void setTransitionSelection (float inSec, float outSec, float shape);
+    void setTiltSelection (float semisPerSec);
+    void straightenSelection();        // drift 0 and tilt 0 (a dead-straight centre line, vibrato kept)
+    void setVibratoSelection (float rateScale, float addCents, float addRateHz);
+    void fixOctaveSelection (int semis);
+    void levelSelection (float amount);
+    void clearDrawnSelection();
+
+    // Undo / redo. A slider drag or other continuous change is one step between beginGesture()
+    // and endGesture().
+    bool undo();
+    bool redo();
+    bool canUndo();
+    bool canRedo();
+    void beginGesture();
+    void endGesture();
+
+    // Off-pitch report: the n notes furthest from their target, in that order. NEXT (N) selects
+    // and shows them one after the other. colourByPitch tints every note by its deviation.
+    int findOffPitch (int n);
+    void nextOffPitch();
+    bool colourByPitch = false;
+    std::vector<polytune::notes::OffPitch> offPitch;
+
+    // The selected notes (all notes if none), time ordered; and their time range.
+    std::vector<uint32_t> selectedOrAll() const;
+    bool selectionRange (double& t0, double& t1) const;
+    const std::set<uint32_t>& selected() const { return selection; }
+    void setSelection (const std::set<uint32_t>& ids) { selection = ids; repaint(); if (onSelectionChanged) onSelectionChanged(); }
 
     // In-plugin playback (DAW stopped): click a note to hear it (looped while the mouse is held,
     // so pitch drags are heard live); click the ruler to place the editor's own playhead and
@@ -49,8 +88,10 @@ public:
     bool audition = true;
     double cursorTime = 0.0;
     std::function<void()> onPlaybackChanged;
+    std::function<void (Tool)> onToolChanged;
 
     Tool tool = Tool::Main;
+    void setTool (Tool t) { tool = t; if (onToolChanged) onToolChanged (t); repaint(); }
     bool snapToScale = true;
     bool followPlayhead = true;
     bool showWaveform = true;
@@ -59,6 +100,8 @@ public:
     void auditionNote (uint32_t id);
     float selectionModulation() const;
     float selectionDrift() const;
+    float snapPitch (float midi) const;
+    static juce::String toolName (Tool);
 
 private:
     void timerCallback() override;
@@ -69,17 +112,21 @@ private:
     float displayPitch (const polytune::notes::Note&) const;
     juce::Rectangle<float> noteBounds (const polytune::notes::Note&) const;
     uint32_t noteAt (juce::Point<float>) const;
-    float snapPitch (float midi) const;
+    uint32_t noteAtTime (juce::Point<float>) const;   // DRAW: the note under x nearest in pitch
     void showMenu();
     void paintNote (juce::Graphics&, const polytune::notes::Note&, bool soloVoice, float waveNorm);
     void paintThroughLines (juce::Graphics&, const polytune::notes::NoteSession&, double t0, double t1);
     std::vector<polytune::notes::PitchPoint> trackScratch, editedScratch;
     juce::String describe (const polytune::notes::Note&) const;
     template <typename Fn> void editSelection (Fn&& fn);
+    void noteChanged();   // after an edit outside editSelection
 
     PolyTuneProcessor& proc;
     std::set<uint32_t> selection;
     uint32_t hovered = 0;
+    polytune::notes::EditHistory history;
+    bool gesture = false;
+    size_t offIndex = 0;
 
     double viewStart = 0.0;
     double pxPerSec = 120.0;
@@ -88,9 +135,13 @@ private:
     static constexpr float keysW = 46.0f;
     static constexpr float rulerH = 18.0f;
 
-    enum class Drag { None, Move, Rubber, Pan, Scale } drag = Drag::None;
+    enum class Drag { None, Move, Rubber, Pan, Scale, Tool } drag = Drag::None;
     juce::Point<float> dragStart;
     std::map<uint32_t, float> dragOrig;
+    std::map<uint32_t, polytune::notes::NoteFx> dragFx;
+    bool dragLeftPart = true;          // Transition tool: the note's start (true) or end
+    uint32_t drawId = 0;               // DRAW tool: the note being drawn on
+    double drawLastT = 0.0; float drawLastM = 0.0f;
     juce::Rectangle<float> rubber;
     double panStartTime = 0.0;
     float panStartMidi = 0.0f;
@@ -102,31 +153,112 @@ private:
     std::vector<std::pair<float, float>> waveScratch;
 };
 
-class NoteEditorPanel : public juce::Component
+// A tool box button with a drawn icon (Melodyne-style tool bar).
+class ToolButton : public juce::Button
+{
+public:
+    ToolButton (PianoRoll::Tool t, const juce::String& label);
+    void paintButton (juce::Graphics&, bool over, bool down) override;
+    const PianoRoll::Tool tool;
+};
+
+// A tile that can be dragged out of the plugin into the DAW / desktop: the files are written when
+// the drag starts (or on click, into the export folder).
+class DragTile : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    DragTile (const juce::String& title, const juce::String& sub);
+    void paint (juce::Graphics&) override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    std::function<juce::StringArray()> makeFiles;   // write the files, return their paths
+    std::function<void (const juce::StringArray&)> onClickFiles;
+    juce::String title, sub;
+private:
+    bool dragging = false, hover = false;
+};
+
+// Right-hand inspector: per-note settings of the selection + import / export / reports.
+class NoteInspector : public juce::Component
+{
+public:
+    struct Row { std::vector<juce::Component*> items; std::vector<int> widths; int height = 22; };
+    void addRow (Row r) { rows.push_back (std::move (r)); }
+    void resized() override;
+    void paint (juce::Graphics&) override;
+    int contentHeight() const;
+    std::vector<int> headerYs;
+private:
+    std::vector<Row> rows;
+};
+
+class NoteEditorPanel : public juce::Component, public juce::FileDragAndDropTarget
 {
 public:
     explicit NoteEditorPanel (PolyTuneProcessor& p);
-    ~NoteEditorPanel() override { playTimer.stopTimer(); if (proc.isPreviewLooping()) proc.stopPreview(); }
+    ~NoteEditorPanel() override;
     void resized() override;
     void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+
+    // IMPORT AUDIO by dropping a file on the editor.
+    bool isInterestedInFileDrag (const juce::StringArray& files) override;
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+    void fileDragEnter (const juce::StringArray&, int, int) override { dropHover = true; repaint(); }
+    void fileDragExit (const juce::StringArray&) override { dropHover = false; repaint(); }
+    static bool isAudioFile (const juce::File&);
+
+    // Starts an import with the IMPORT settings (placement, offset, auto-align).
+    bool importFile (const juce::File& f);
+    // Files for the export tiles (also used when dragging them out).
+    enum class Export { Midi, NotesWav, PhrasesWav, SelectionWav };
+    juce::StringArray exportFiles (Export);
+    PianoRoll& pianoRoll() { return roll; }
 
 private:
     void updateCaptureButton();
     void selectTool (PianoRoll::Tool);
+    void refreshInspector();
+    void pollStatus();
+    void showExportMenu();
+    void chooseImportFile();
     PolyTuneProcessor& proc;
     PianoRoll roll;
+    bool dropHover = false;
 
-    juce::TextButton captureBtn { "CAPTURE" }, editsBtn { "EDITS ON" }, snapBtn { "DRAG: SCALE" },
+    juce::TextButton captureBtn { "CAPTURE" }, autoBtn { "AUTO" }, editsBtn { "EDITS ON" }, snapBtn { "DRAG: SCALE" },
                      followBtn { "FOLLOW" }, fitBtn { "FIT" }, waveBtn { "WAVEFORM" },
-                     toolMain { "MAIN" }, toolCenter { "PITCH CENTER" }, toolMod { "MODULATION" },
-                     toolDrift { "DRIFT" }, toolSplit { "SPLIT" },
+                     undoBtn { "UNDO" }, redoBtn { "REDO" }, importBtn { "IMPORT AUDIO" }, exportBtn { "EXPORT" },
                      centerBtn { "SNAP TO SCALE" }, selectAllBtn { "SELECT ALL" }, bypassBtn { "BYPASS" }, resetBtn { "RESET" },
-                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" }, correctBtn { "APPLY CORRECTION" },
+                     mergeBtn { "MERGE" }, clearBtn { "CLEAR ALL" },
                      playBtn { "PLAY" }, auditionBtn { "HEAR NOTES" };
+    std::vector<std::unique_ptr<ToolButton>> tools;
     void updatePlayButton();
     struct PlayTimer : juce::Timer { std::function<void()> fn; void timerCallback() override { fn(); } } playTimer;
-    juce::Slider modSlider, driftSlider, transitionSlider, detailSlider, corrCentreSlider, corrDriftSlider;
-    juce::Label modLabel, driftLabel, transitionLabel, info, hint, detailLabel, corrCentreLabel, corrDriftLabel;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transitionAtt;
+    juce::Label info, hint;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> editsAtt;
+
+    // ---- inspector ----
+    juce::Viewport inspectorView;
+    NoteInspector inspector;
+    std::vector<std::unique_ptr<juce::Component>> owned;
+    template <typename T, typename... A> T& make (A&&... a) { owned.push_back (std::make_unique<T> (std::forward<A> (a)...)); return static_cast<T&> (*owned.back()); }
+    juce::Label& label (const juce::String& text, bool header = false);
+    juce::Slider& slider (double lo, double hi, double step, const juce::String& suffix, double dflt);
+    juce::TextButton& button (const juce::String& text, bool toggle = false);
+    void bindSlider (juce::Slider&, std::function<void (double)> apply);
+    juce::Label* noteInfo = nullptr, *offInfo = nullptr, *importStatus = nullptr;
+    juce::Slider *modS = nullptr, *driftS = nullptr, *tiltS = nullptr, *vibRateS = nullptr, *vibAddS = nullptr, *vibAddRateS = nullptr,
+                 *transInS = nullptr, *transOutS = nullptr, *transShapeS = nullptr, *gainS = nullptr, *fadeInS = nullptr, *fadeOutS = nullptr,
+                 *formantS = nullptr, *levelS = nullptr, *detailS = nullptr, *corrCentreS = nullptr, *corrDriftS = nullptr,
+                 *offCountS = nullptr, *offsetS = nullptr, *globalTransS = nullptr;
+    juce::TextButton *muteB = nullptr, *colourB = nullptr, *alignB = nullptr, *bendB = nullptr, *cancelImportB = nullptr;
+    juce::ComboBox* placeC = nullptr;
+    double importProgressValue = 0.0;
+    juce::ProgressBar* progress = nullptr;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> transitionAtt;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::String lastStatus;
+    bool refreshing = false, wasImporting = false;
 };

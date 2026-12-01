@@ -47,7 +47,7 @@ inline std::vector<OffPitch> offPitchNotes (const NoteSession& s, const std::fun
     }
     std::stable_sort (v.begin(), v.end(), [] (const auto& a, const auto& b) {
         const float x = std::fabs (a.first.cents), y = std::fabs (b.first.cents);
-        return x > y || (x == y && a.second < b.second);
+        return x > y || (! (x < y) && a.second < b.second);
     });
     std::vector<OffPitch> out;
     for (const auto& e : v) { if (maxCount > 0 && out.size() >= maxCount) break; out.push_back (e.first); }

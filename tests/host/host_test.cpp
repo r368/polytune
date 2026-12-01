@@ -489,6 +489,151 @@ static void noteEditorFeatureTests (const CheckFn& check, const juce::File& out)
             check (std::abs (20.0f * std::log10 (rr / p0) + 6.0f) < 1.0f, "offline render applies the note gain");
         }
     }
+    // ---- the note editor UI: import at the DAW cursor, tools, undo / redo, reports, export tiles ----
+    {
+        auto q = makeProc (ph, 0, audioDir);
+        q->exportFolder = out.getChildFile ("exports");
+        q->exportFolder.deleteRecursively();
+        std::unique_ptr<juce::AudioProcessorEditor> ed (q->createEditor());
+        ed->setSize (1120, 760);
+        for (auto* c : ed->getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c))
+                if (b->getButtonText() == "NOTE EDITOR") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
+        NoteEditorPanel* np = nullptr;
+        for (auto* c : ed->getChildren()) if (auto* x = dynamic_cast<NoteEditorPanel*> (c)) np = x;
+        check (np != nullptr, "note editor panel");
+        if (np == nullptr) return;
+        auto findButton = [np] (const juce::String& text) -> juce::Button*
+        {
+            for (auto* c : np->getChildren()) if (auto* b = dynamic_cast<juce::Button*> (c)) if (b->getButtonText() == text) return b;
+            return nullptr;
+        };
+        // the DAW cursor sits at 1.5 s (transport stopped): IMPORT AUDIO places the file there
+        {
+            ph.playing = false; ph.time = 1.5;
+            juce::AudioBuffer<float> buf (2, 512); buf.clear(); juce::MidiBuffer midi;
+            q->processBlock (buf, midi);
+            ph.playing = true;
+        }
+        const bool started = np->importFile (wavFile);
+        waitJobs (*q, [&] { return ! q->isImporting(); });
+        np->resized();
+        int good = 0, count = 0; notesMatch (*q, 1.5, good, count);
+        check (started && std::abs (q->lastImportStart() - 1.5) < 1e-6 && good == 4, "UI import: the file lands at the DAW cursor (1.5 s) by default");
+        check (NoteEditorPanel::isAudioFile (juce::File ("/x/a.MP3")) && NoteEditorPanel::isAudioFile (juce::File ("/x/a.flac")) && ! NoteEditorPanel::isAudioFile (juce::File ("/x/a.txt"))
+               && np->isInterestedInFileDrag ({ wavFile.getFullPathName() }), "drag and drop accepts audio files");
+
+        auto& roll = np->pianoRoll();
+        std::vector<uint32_t> ids;
+        { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto& n : q->noteHooks.session().notes()) ids.push_back (n.id); }
+        auto note = [&] (size_t k) { std::lock_guard<std::mutex> l (q->sessionMutex); return *q->noteHooks.session().findNote (ids[k]); };
+
+        // tools by key: 1-9, 0
+        roll.keyPressed (juce::KeyPress ('6', 0, '6'));
+        bool ampOn = false;
+        for (auto* c : np->getChildren()) if (auto* t = dynamic_cast<ToolButton*> (c)) if (t->tool == PianoRoll::Tool::Amplitude) ampOn = t->getToggleState();
+        roll.keyPressed (juce::KeyPress ('0', 0, '0'));
+        const bool tiltKey = roll.tool == PianoRoll::Tool::Tilt;
+        roll.keyPressed (juce::KeyPress ('1', 0, '1'));
+        check (ampOn && tiltKey && roll.tool == PianoRoll::Tool::Main, "tool box: keys 6 = Amplitude, 0 = Tilt, 1 = Main (and the tool button lights up)");
+
+        // undo / redo of tool edits, macro and a whole slider gesture
+        roll.setSelection ({ ids[1] });
+        roll.setGainSelection (-6.0f);
+        roll.transposeSelection (2.0f);
+        const float movedTo = note (1).editedPitch;
+        auto* undoB = findButton ("UNDO"); auto* redoB = findButton ("REDO");
+        if (undoB && undoB->onClick) undoB->onClick();
+        const bool undo1 = note (1).fx.gainDb == -6.0f && note (1).editedPitch != movedTo;
+        roll.keyPressed (juce::KeyPress ('z', juce::ModifierKeys::commandModifier, 0));
+        const bool undo2 = note (1).fx.gainDb == 0.0f;
+        roll.keyPressed (juce::KeyPress ('z', juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier, 0));
+        const bool redo1 = note (1).fx.gainDb == -6.0f;
+        roll.keyPressed (juce::KeyPress ('y', juce::ModifierKeys::commandModifier, 0));
+        const bool redo2 = std::abs (note (1).editedPitch - movedTo) < 1e-5f;
+        check (undoB != nullptr && redoB != nullptr && undo1 && undo2 && redo1 && redo2,
+               "UNDO button / Ctrl+Z undo the transpose, then the gain; Shift+Ctrl+Z and Ctrl+Y redo them");
+        roll.beginGesture();
+        for (int i = 1; i <= 10; ++i) roll.setFormantSelection (0.5f * (float) i);   // a slider drag
+        roll.endGesture();
+        const bool f5 = std::abs (note (1).fx.formantSemis - 5.0f) < 1e-5f;
+        roll.undo();
+        check (f5 && note (1).fx.formantSemis == 0.0f && std::abs (note (1).editedPitch - movedTo) < 1e-5f, "a whole slider drag is one undo step");
+        roll.setSelection ({ ids[0], ids[1] });
+        roll.levelSelection (1.0f);
+        const bool leveled = note (0).fx.gainDb != 0.0f || note (1).fx.gainDb != -6.0f;
+        roll.undo();
+        roll.setSelection ({ ids[1] });
+        roll.mergeSelection();   // one note: nothing to merge, no undo step
+        roll.setSelection ({ ids[2] });
+        roll.fixOctaveSelection (12);
+        const bool oct = note (2).fx.octave == 12;
+        roll.undo();
+        check (leveled && oct && note (2).fx.octave == 0 && note (1).fx.gainDb == -6.0f, "LEVELING and FIX OCTAVE are undoable");
+
+        // off-pitch report: sung 62.20 (+20c), 63.75 (-25c), 67.15 (+15c), 64.70 (-30c) -> worst two are notes 4 and 2
+        roll.setSelection ({});
+        { std::lock_guard<std::mutex> l (q->sessionMutex); for (auto id : ids) q->noteHooks.session().resetNote (id); q->noteHooks.session().publish(); }
+        // expected: the two notes whose detected centre is furthest from a C-major note (computed here independently)
+        std::vector<std::pair<float, uint32_t>> devs;
+        for (size_t k = 0; k < ids.size(); ++k)
+        {
+            const float c = note (k).originalCentre, t = q->snapToScale (c);
+            devs.push_back ({ std::abs (c - t) * 100.0f, ids[k] });
+        }
+        std::sort (devs.begin(), devs.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+        const int nOff = roll.findOffPitch (2);
+        const bool offOk = nOff == 2 && roll.offPitch[0].id == devs[0].second && roll.offPitch[1].id == devs[1].second
+                           && std::abs (std::abs (roll.offPitch[0].cents) - devs[0].first) < 0.1f;
+        roll.keyPressed (juce::KeyPress ('n', 0, 'n'));
+        const bool nextOk = roll.selected().size() == 1 && *roll.selected().begin() == devs[0].second;
+        roll.keyPressed (juce::KeyPress ('n', 0, 'n'));
+        std::printf ("off-pitch: %.1fc %.1fc found %.1fc %.1fc\n", devs[0].first, devs[1].first, nOff > 0 ? roll.offPitch[0].cents : 0.0f, nOff > 1 ? roll.offPitch[1].cents : 0.0f);
+        check (offOk && nextOk && *roll.selected().begin() == devs[1].second, "OFF-PITCH: the 2 worst notes found, N steps through them");
+
+        // export tiles (what a drag-out writes)
+        roll.setSelection ({});
+        const auto midiFiles = np->exportFiles (NoteEditorPanel::Export::Midi);
+        const auto noteFiles = np->exportFiles (NoteEditorPanel::Export::NotesWav);
+        const auto phraseFiles = np->exportFiles (NoteEditorPanel::Export::PhrasesWav);
+        roll.setSelection ({ ids[1], ids[2] });
+        const auto selFiles = np->exportFiles (NoteEditorPanel::Export::SelectionWav);
+        double selLen = 0.0;
+        if (selFiles.size() == 1)
+        {
+            juce::AudioFormatManager fm; fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File (selFiles[0])));
+            if (rd) selLen = (double) rd->lengthInSamples / rd->sampleRate;
+        }
+        const double wantLen = note (2).end - note (1).start + 0.15;
+        std::printf ("export tiles: %d midi, %d notes, %d phrases, selection %.3f s (want %.3f)\n", midiFiles.size(), noteFiles.size(), phraseFiles.size(), selLen, wantLen);
+        check (midiFiles.size() == 1 && noteFiles.size() == 4 && phraseFiles.size() == 1 && std::abs (selLen - wantLen) < 0.01,
+               "EXPORT tiles: MIDI, 4 note WAVs, 1 phrase WAV, RENDER of the 2 selected notes");
+
+        // a look at the tools: edits on the imported vocal, Amplitude tool, colours by pitch
+        {
+            const auto n2 = note (2), n3 = note (3);
+            std::lock_guard<std::mutex> l (q->sessionMutex);
+            auto& s = q->noteHooks.session();
+            s.setGainDb (ids[0], -9.0f); s.setFades (ids[0], 0.1f, 0.15f);
+            s.setFormant (ids[1], 4.0f);
+            s.setTransition (ids[2], 0.12f, 0.08f, 0.3f);
+            s.setTilt (ids[2], 1.5f, n2.start);
+            s.drawPitch (ids[3], n3.start + 0.1, 65.0f, n3.start + 0.5, 66.0f);
+            s.setMuted (ids[3], false);
+            s.publish();
+        }
+        roll.setSelection ({ ids[2] });
+        roll.zoomToFit();
+        roll.setTool (PianoRoll::Tool::Amplitude);
+        snapshot (*ed, out.getChildFile ("editor_tools.png"));
+        roll.colourByPitch = true;
+        roll.setTool (PianoRoll::Tool::Formant);
+        snapshot (*ed, out.getChildFile ("editor_offpitch_formant.png"));
+        np->fileDragEnter ({ wavFile.getFullPathName() }, 10, 10);
+        snapshot (*ed, out.getChildFile ("editor_drop.png"));
+        np->fileDragExit ({ wavFile.getFullPathName() });
+    }
 }
 
 int main()
