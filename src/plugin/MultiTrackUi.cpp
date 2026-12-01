@@ -376,8 +376,9 @@ void NoteEditorPanel::buildMultiInspector()
         imp.onClick = [this]
         {
             multi->chooser = std::make_unique<juce::FileChooser> ("Load a MIDI guide", juce::File(), "*.mid;*.midi");
+            NoteEditorPanel* const self = this;  // MSVC: 'this' in a nested init-capture names the lambda
             multi->chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                                         [safe = juce::Component::SafePointer<NoteEditorPanel> (this)] (const juce::FileChooser& fc)
+                                         [safe = juce::Component::SafePointer<NoteEditorPanel> (self)] (const juce::FileChooser& fc)
             {
                 if (safe != nullptr && fc.getResult().existsAsFile()) safe->importMidiGuideFile (fc.getResult());
             });
@@ -480,8 +481,9 @@ void NoteEditorPanel::buildMultiInspector()
             int i = 0;
             for (const auto& p : peers) menu.addItem (100 + i++, p.name, true, roll.hiddenPeers.count (p.id) == 0);
             if (peers.empty()) menu.addItem (2, "(no other PolyTune in this group)", false);
+            NoteEditorPanel* const self = this;  // MSVC: 'this' in a nested init-capture names the lambda
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (multi->tracksB),
-                                [safe = juce::Component::SafePointer<NoteEditorPanel> (this), peers] (int r)
+                                [safe = juce::Component::SafePointer<NoteEditorPanel> (self), peers] (int r)
             {
                 if (safe == nullptr || r == 0) return;
                 auto& pr = safe->roll;
@@ -598,8 +600,9 @@ void NoteEditorPanel::buildMultiInspector()
         m.bFiles->onClick = [this, preset]
         {
             multi->chooser = std::make_unique<juce::FileChooser> ("Batch: choose audio files", juce::File(), "*.wav;*.wave;*.aif;*.aiff;*.flac;*.mp3;*.ogg");
+            NoteEditorPanel* const self = this;  // MSVC: 'this' in a nested init-capture names the lambda
             multi->chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectMultipleItems,
-                                         [safe = juce::Component::SafePointer<NoteEditorPanel> (this), preset] (const juce::FileChooser& fc)
+                                         [safe = juce::Component::SafePointer<NoteEditorPanel> (self), preset] (const juce::FileChooser& fc)
             {
                 if (safe == nullptr || fc.getResults().isEmpty()) return;
                 safe->multi->pendingFiles = fc.getResults();
