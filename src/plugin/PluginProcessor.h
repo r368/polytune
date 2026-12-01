@@ -9,12 +9,19 @@
 #include "notes/AudioSidecar.h"
 #include "notes/ImportJob.h"
 #include "live/KeyDetector.h"
+// ---- Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch) ----
+#include "notes/ChordTrack.h"
+#include "notes/MidiGuide.h"
+#include "link/InstanceRegistry.h"
+namespace polytune::notes { class BatchJob; }
+// ---- end Phase 3 multi-track ----
 #include <mutex>
 #include <thread>
 
 namespace polytune { class MonoTuner; class PolyTuner; class HarmonyEngine; }
 
-class PolyTuneProcessor : public juce::AudioProcessor, private juce::Timer
+class PolyTuneProcessor : public juce::AudioProcessor, private juce::Timer,
+                          public polytune::link::LinkTarget   // Phase 3: LINK (BATCH APPLY from other instances)
 {
 public:
     PolyTuneProcessor();
@@ -142,6 +149,105 @@ public:
     juce::File exportFolder;                         // default: Documents/PolyTune Exports
     std::atomic<double> hostBpm { 120.0 };
     float snapToScale (float midi) const;            // nearest note of the key / scale
+
+
+    // =====================================================================================
+    //  Phase 3 multi-track: MIDI guide (C5), chord track (C8), LINK (E2), multi-track view (C7),
+    //  MATCH TO LEAD (C6), batch (F3). Implemented in PluginProcessorMulti.cpp.
+    // =====================================================================================
+    // midiGuide and chordTrack: message thread and state save/load, under multiMutex.
+    // Lock order: sessionMutex may be held when taking multiMutex, never the other way round.
+    mutable std::mutex multiMutex;
+    polytune::notes::MidiGuide midiGuide;
+    polytune::notes::ChordTrack chordTrack;
+    std::atomic<bool> hostBpmKnown { false };       // the host reported a tempo (else MIDI guides use the file's)
+
+    // ---- C5 MIDI guide file ----
+    // Loads a .mid as the guide (placeAt = song time of the file's 0), then optionally snaps the
+    // notes (ids, or all if empty) to it. message: what happened, for the GUI.
+    bool importMidiGuide (const juce::File& file, double placeAt, bool snapNow, bool anyOctave,
+                          const std::vector<uint32_t>& ids, juce::String& message);
+    int snapToGuide (const std::vector<uint32_t>& ids, bool anyOctave);   // notes changed
+    void clearMidiGuide();
+
+    // ---- C8 chord track ----
+    std::atomic<bool> chordRecord { false };        // CHORD REC: chords from the MIDI input while the DAW plays
+    std::atomic<bool> chordSnap { false };          // SNAP TO SCALE uses the chord tones where there is a chord
+    // Nearest chord tone of the chord over [t0, t1) (if chordSnap and there is one), else the scale note.
+    float snapToChordOrScale (float midi, double t0, double t1) const;
+    void chordTrackChanged();                       // after editing chordTrack (call without multiMutex held)
+    int chordsFromGuide();                          // chord track from a polyphonic guide; returns chords made
+    uint16_t chordTargetMaskAt (double t) const noexcept;   // what CHORD TARGETS uses at t (0 = no chord)
+
+    // ---- E2 LINK ----
+    void setLinkGroup (int group);                  // 0 = off, 1..8 = A..H
+    int linkGroup() const noexcept { return linkGroup_.load(); }
+    void setTrackName (const juce::String& name);   // used when the host gives no track name
+    juce::String trackName() const;                 // what other instances show
+    juce::String hostTrackName() const;
+    std::atomic<bool> linkSpeed { false };          // LINK SPEED: also sync retune / humanize / flex / transition
+    void updateTrackProperties (const TrackProperties& properties) override;
+    uint64_t linkId() const noexcept;
+    struct PeerInfo { uint64_t id = 0; juce::String name; juce::Colour colour; std::shared_ptr<const polytune::link::PeerSnapshot> snap; };
+    std::vector<PeerInfo> linkedPeers() const;      // the other instances of this instance's group
+    void pollLink();                                // timer: own snapshot + group sync (public for tests)
+    void refreshSnapshot() override;                // rebuilds this instance's PeerSnapshot now
+
+    // ---- C6 MATCH TO LEAD ----
+    polytune::notes::MatchReport matchToLead (uint64_t leadId, const std::vector<uint32_t>& ids, const polytune::notes::MatchOptions& opt);
+
+    // ---- F3 batch ----
+    int applyBatchPreset (const polytune::link::BatchPreset& preset) override;   // this instance; notes changed
+    int batchApplyToGroup (const polytune::link::BatchPreset& preset, int& instances);   // this + its LINK group
+    bool startBatch (const juce::Array<juce::File>& files, const juce::File& outFolder, const polytune::link::BatchPreset& preset, juce::String& error);
+    bool isBatchRunning() const noexcept { return batchJob != nullptr; }
+    float batchProgress() const noexcept;
+    void cancelBatch();
+    juce::String batchStatus() const;
+    struct BatchFileResult { juce::File in, out; bool ok = false; juce::String error; int notes = 0; };
+    std::vector<BatchFileResult> lastBatchResults;
+    std::array<bool, 12> maskForKeyScale (int key, int scale) const;   // Custom = the custom notes
+
+    void pollMultiTrack();                          // the processor's timer (public so tests can pump it)
+
+private:
+    void multiInit();
+    void multiShutdown();
+    void multiSaveState (juce::ValueTree& state);
+    void multiLoadState (juce::ValueTree& state);
+    void multiMidiHeldChanged (int sampleOffset) noexcept;                                   // audio thread
+    void multiAfterTimeline (polytune::TunerParams& p, bool playing, double blockTime, int numSamples) noexcept;   // audio thread
+    void multiChordTargetsAt (polytune::TunerParams& p, double t, const std::array<bool, 12>& baseMask,
+                              const std::array<bool, 12>& baseBypass) const noexcept;        // any render thread
+    void drainChordEvents();
+    juce::SharedResourcePointer<polytune::link::InstanceRegistry> registry;
+    std::shared_ptr<polytune::link::LinkNode> linkNode;
+    std::atomic<int> linkGroup_ { 0 };
+    juce::String userTrackName;
+    struct LinkLocal { int key = 0, scale = 1; std::array<bool, 12> custom {}; std::array<float, 4> speed {}; uint64_t chordsRev = 0; };
+    LinkLocal readLinkLocal() const;
+    void applyGroupState (const polytune::link::GroupState& gs, bool speedOnly);
+    void publishGroupState (const LinkLocal& l);
+    int syncedGroup = 0;
+    uint64_t appliedVersion = 0;
+    LinkLocal lastSynced;
+    bool lastLinkSpeed = false;
+    uint64_t snapshotRevision = ~uint64_t (0);
+    int snapshotTicks = 0;
+    polytune::notes::RcuStore<polytune::notes::ChordTable> chordTable;
+    uint64_t chordTablePublished = ~uint64_t (0);
+    struct ChordEv { int offset; uint64_t held[2]; };
+    std::array<ChordEv, 32> chordEvBlock {};
+    int chordEvCount = 0;
+    std::array<polytune::notes::HeldEvent, 1024> chordFifo {};
+    std::atomic<uint32_t> chordFifoW { 0 }, chordFifoR { 0 };
+    bool chordRecActive = false;                    // audio thread
+    double chordLastTime = 0.0;                     // audio thread
+    polytune::notes::ChordRecorder chordRecorder;
+    std::unique_ptr<polytune::notes::BatchJob> batchJob;
+    juce::String batchStatusText;
+public:
+    // ==== end Phase 3 multi-track ====
 
 private:
     // ---- note editor backend state ----
