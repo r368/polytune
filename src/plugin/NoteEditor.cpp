@@ -1965,6 +1965,8 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
 NoteEditorPanel::~NoteEditorPanel()
 {
     playTimer.stopTimer();
+    roll.onViewChanged = nullptr;
+    multi.reset();   // Phase 3: its attachments and chord lane refer to buttons and the roll, which are destroyed before it
     if (proc.isPreviewLooping()) proc.stopPreview();
     transitionAtt.reset();
     inspectorView.setViewedComponent (nullptr, false);
