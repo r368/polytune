@@ -41,6 +41,11 @@ add_executable(test_notes notes/test_notes.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../sr
 target_link_libraries(test_notes PRIVATE Threads::Threads)
 add_test(NAME notes COMMAND test_notes)
 
+# Timeline features: timing edits (WSOLA), takes, beat lock, from-store playback
+add_executable(test_timeline notes/test_timeline.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/notes/NoteSession.cpp)
+target_link_libraries(test_timeline PRIVATE Threads::Threads)
+add_test(NAME timeline COMMAND test_timeline)
+
 # Live features: breath / sibilant protection and octave guard (both engines)
 add_executable(test_protect correction/test_protect.cpp)
 add_test(NAME protect COMMAND test_protect)

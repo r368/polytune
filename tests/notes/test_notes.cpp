@@ -1098,7 +1098,7 @@ static void testV1Load()
     CHECK (t.notes().size() == 8 && t.notes()[2].modScale == 0.75f && t.notes()[5].driftScale == 0.0f && ! t.notes()[0].drift.empty(), "v1 field mapping");
     const std::string v2 = t.serialize();
     NoteSession u;
-    CHECK (v2[4] == 4 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v4 (current version)");
+    CHECK (v2[4] == 5 && u.deserialize (v2) && u.serialize() == v2, "re-saved as v5 (current version)");
     std::printf ("  v1 %zu bytes -> v2 %zu bytes (adds stable range, drift curve, vibrato, amplitudes)\n", v1.size(), v2.size());
 }
 
@@ -1337,7 +1337,7 @@ static void testDetailSerialize()
     s.setEditedPitch (s.notes()[1].id, 64.0f);
     const std::string a = s.serialize();
     NoteSession t;
-    CHECK (a[4] == 4 && t.deserialize (a) && t.detail() == 0.8f && sameNotes (s, t) && t.serialize() == a, "v4 round trip keeps frames, notes and detail");
+    CHECK (a[4] == 5 && t.deserialize (a) && t.detail() == 0.8f && sameNotes (s, t) && t.serialize() == a, "v5 round trip keeps frames, notes and detail");
     // the loaded session re-segments from its own frames
     NoteSession u = t;
     u.setDetail (0.5f); t.setDetail (0.5f); s.setDetail (0.5f);
@@ -1797,7 +1797,7 @@ static void testSerializeV4()
     CHECK (! s.coverage().empty() && s.isCovered (T0 + 1.0) && ! s.isCovered (T0 + 5.0), "coverage after a pass");
     const std::string a = s.serialize();
     NoteSession t;
-    CHECK (a[4] == 4 && t.deserialize (a) && sameNotes (s, t) && t.serialize() == a && t.coverage() == s.coverage(), "v4 round trip: identical bytes, edits and coverage");
+    CHECK (a[4] == 5 && t.deserialize (a) && sameNotes (s, t) && t.serialize() == a && t.coverage() == s.coverage(), "v5 round trip: identical bytes, edits and coverage");
     bool rejected = true;
     for (size_t cut = a.size() - 40; cut < a.size(); ++cut) { NoteSession x; rejected = rejected && ! x.deserialize (a.substr (0, cut)); }
     CHECK (rejected, "truncated v4 tails rejected");

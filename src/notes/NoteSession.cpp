@@ -1300,7 +1300,7 @@ struct Reader
 };
 
 constexpr char kMagic[4] = { 'P', 'T', 'N', 'S' };
-constexpr uint8_t kVersion = 4;
+constexpr uint8_t kVersion = 5;
 
 } // namespace
 
@@ -1653,6 +1653,11 @@ void takeToolEdits (Note& nt, const Note& o)
     if (o.fx.octave != 0) shiftNotePitch (nt, (float) o.fx.octave);
     nt.fx = o.fx;
     nt.drawn = o.drawn;
+    if (o.isTimed())   // timing edit: the old note's linear time map, applied to the new boundaries
+    {
+        nt.timeIn = o.outOf (nt.start) - nt.start;
+        nt.timeOut = o.outOf (nt.end) - nt.end;
+    }
 }
 
 // The note centre in the domain the engines detect (octave fix undone).
@@ -2066,7 +2071,13 @@ uint32_t NoteSession::split (uint32_t id, double time)
     right.start = time;
     right.curve.assign (it, nt->curve.end());
     nt->curve.erase (it, nt->curve.end());
+    const double splitOut = nt->outOf (time);   // timing: the split point is heard where it was heard before
     nt->end = time;
+    if (nt->isTimed())
+    {
+        nt->timeOut = splitOut - time;
+        right.timeIn = splitOut - time;
+    }
     // tool edits: the left part keeps the fade-in / transition-in, the right part the outgoing ones
     nt->fx.fadeOut = 0.0f; nt->fx.transOut = 0.0f;
     right.fx.fadeIn = 0.0f; right.fx.transIn = 0.0f;
@@ -2133,6 +2144,8 @@ bool NoteSession::merge (uint32_t idA, uint32_t idB)
             m.drawn = std::move (out);
         }
     }
+    m.timeIn = a->timeIn;
+    m.timeOut = a->end >= b->end ? a->timeOut : b->timeOut;
     m.end = std::max (a->end, b->end);
     m.curve.insert (m.curve.end(), bb.curve.begin(), bb.curve.end());
     analyseNoteImpl (m, cfg_);
@@ -2562,7 +2575,9 @@ void NoteSession::importMaterial (double t0, double t1, const std::vector<Captur
 //   With an octave fix the note's curve points refer to frames at (point pitch - octave); centre,
 //   edited pitch and drift are stored octave-corrected.
 //  v2 sessions load with the default detail (SegmentationConfig::detail), notes as stored.
-//  v1..v3 load without tool edits and without coverage.
+//  v5: v4 followed by the timing edits (TIME tool):
+//   | var nTimed | per timed note: var noteIndex (ascending), f64 timeIn, f64 timeOut
+//  v1..v3 load without tool edits and without coverage; v1..v4 without timing edits.
 //  v1: frames without ampCode; notes: id, voice, start, end, centre, edited, f32 flatten,
 //  state, points; no waveform. Loaded with modScale = driftScale = 1 - flatten and the
 //  analysis recomputed.
@@ -2694,6 +2709,14 @@ std::string NoteSession::serialize() const
         w.var (coverage_.size());
         for (const auto& c : coverage_) { w.f64 (c.first); w.f64 (c.second); }
     }
+    // v5: timing edits
+    {
+        size_t nT = 0;
+        for (const Note& nt : notes_) if (nt.isTimed()) ++nT;
+        w.var (nT);
+        for (size_t i = 0; i < notes_.size(); ++i)
+            if (notes_[i].isTimed()) { w.var (i); w.f64 (notes_[i].timeIn); w.f64 (notes_[i].timeOut); }
+    }
     return std::move (w.s);
 }
 
@@ -2702,7 +2725,7 @@ bool NoteSession::deserialize (const std::string& data)
     Reader r { (const unsigned char*) data.data(), (const unsigned char*) data.data() + data.size() };
     for (char c : kMagic) if (r.u8() != (uint8_t) c) return false;
     const uint8_t ver = r.u8();
-    if ((ver < 1 || ver > 4) || ! r.ok) return false;
+    if ((ver < 1 || ver > 5) || ! r.ok) return false;
     const bool v2 = ver >= 2;   // v3 = v2 + detail
     const uint64_t nF = r.var();
     if (! r.ok || nF > data.size()) return false;
@@ -2871,6 +2894,21 @@ bool NoteSession::deserialize (const std::string& data)
             cov.push_back ({ a, b });
         }
     }
+    if (ver >= 5)
+    {
+        const uint64_t nT = r.var();
+        if (! r.ok || nT > nts.size()) return false;
+        uint64_t prevIdx = 0;
+        for (uint64_t q = 0; q < nT; ++q)
+        {
+            const uint64_t idx = r.var();
+            if (! r.ok || idx >= nts.size() || (q > 0 && idx <= prevIdx)) return false;
+            prevIdx = idx;
+            Note& nt = nts[(size_t) idx];
+            nt.timeIn = r.f64(); nt.timeOut = r.f64();
+            if (! r.ok || ! std::isfinite (nt.timeIn) || ! std::isfinite (nt.timeOut) || ! (nt.outEnd() > nt.outStart())) return false;
+        }
+    }
     if (! r.ok) return false;
     {
         std::vector<uint32_t> ids;
@@ -2912,6 +2950,7 @@ bool NoteSession::deserialize (const std::string& data)
 // ---------------------------------------------------------------------------------------
 //  Realtime table
 // ---------------------------------------------------------------------------------------
+namespace { void remapNoteLinear (Note& n, double os, double oe); }
 std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
 {
     auto t = std::make_unique<OverrideTable>();
@@ -2919,16 +2958,30 @@ std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
     bool anyEdit = false;
     for (const Note& nt : notes_) if (nt.state != NoteState::Auto || nt.fx.hasLevelEdits()) { anyEdit = true; break; }
     if (! anyEdit) { t->segStart.push_back (0); return t; }
+    // Timing edits: the engines hear a timed section at its out time, so the table holds every note
+    // that the timing map moves at its out position (a linear remap of the note).
+    std::vector<Note> mappedNotes;
+    const PiecewiseMap& tm = timingMap();
+    if (! tm.empty())
+    {
+        mappedNotes = notes_;
+        for (Note& n : mappedNotes)
+        {
+            const double os = tm.inverse (n.start), oe = tm.inverse (n.end);
+            if (std::fabs (os - n.start) > 1.0e-9 || std::fabs (oe - n.end) > 1.0e-9) remapNoteLinear (n, os, oe);
+        }
+    }
+    const std::vector<Note>& notesT = tm.empty() ? notes_ : mappedNotes;
 
     // all notes go in: an unedited note that is closer to the detected pitch must win the
     // match (and return "no override") instead of letting a neighbouring edited voice grab it
     std::vector<size_t> idx;
-    for (size_t i = 0; i < notes_.size(); ++i) if (notes_[i].end > notes_[i].start) idx.push_back (i);
+    for (size_t i = 0; i < notesT.size(); ++i) if (notesT[i].end > notesT[i].start) idx.push_back (i);
     t->entries.reserve (idx.size());
     std::vector<float> dev;
     for (size_t i : idx)
     {
-        const Note& nt = notes_[i];
+        const Note& nt = notesT[i];
         OverrideEntry e;
         e.centre = detectedCentre (nt); e.centreTrue = nt.originalCentre; e.edited = nt.editedPitch; e.state = nt.state;
         e.modScale = nt.modScale; e.driftScale = nt.driftScale;
@@ -2961,20 +3014,20 @@ std::unique_ptr<OverrideTable> NoteSession::buildOverrideTable() const
     }
     // elementary segments via a sweep
     std::vector<double> b;
-    for (size_t i : idx) { b.push_back (notes_[i].start); b.push_back (notes_[i].end); }
+    for (size_t i : idx) { b.push_back (notesT[i].start); b.push_back (notesT[i].end); }
     std::sort (b.begin(), b.end());
     b.erase (std::unique (b.begin(), b.end()), b.end());
     std::vector<uint32_t> byStart (idx.size());
     std::iota (byStart.begin(), byStart.end(), 0u);
-    std::sort (byStart.begin(), byStart.end(), [&] (uint32_t x, uint32_t y) { return notes_[idx[x]].start < notes_[idx[y]].start; });
+    std::sort (byStart.begin(), byStart.end(), [&] (uint32_t x, uint32_t y) { return notesT[idx[x]].start < notesT[idx[y]].start; });
     std::vector<uint32_t> active;
     size_t next = 0;
     t->bounds = b;
     t->segStart.reserve (b.size());
     for (size_t s = 0; s + 1 < b.size(); ++s)
     {
-        active.erase (std::remove_if (active.begin(), active.end(), [&] (uint32_t e) { return notes_[idx[e]].end <= b[s]; }), active.end());
-        while (next < byStart.size() && notes_[idx[byStart[next]]].start <= b[s]) active.push_back (byStart[next++]);
+        active.erase (std::remove_if (active.begin(), active.end(), [&] (uint32_t e) { return notesT[idx[e]].end <= b[s]; }), active.end());
+        while (next < byStart.size() && notesT[idx[byStart[next]]].start <= b[s]) active.push_back (byStart[next++]);
         t->segStart.push_back ((uint32_t) t->refs.size());
         t->refs.insert (t->refs.end(), active.begin(), active.end());
     }
@@ -2993,5 +3046,319 @@ void NoteSession::publish()
     }
     tableDirty_ = false;
 }
+
+
+// ---------------------------------------------------------------------------------------
+//  Timing edits (TIME tool), warping (tempo lock), take material
+// ---------------------------------------------------------------------------------------
+namespace {
+// Linear remap of a note's times: t -> os + (t - start) * k. Used to put timed notes into out time
+// for the realtime table.
+void remapNoteLinear (Note& n, double os, double oe)
+{
+    const double len = n.end - n.start;
+    if (! (len > 1.0e-9) || ! (oe > os)) return;
+    const double k = (oe - os) / len, s0 = n.start;
+    auto f = [&] (double t) { return os + (t - s0) * k; };
+    auto finv = [&] (double t) { return s0 + (t - os) / k; };
+    n.stableStart = f (n.stableStart); n.stableEnd = f (n.stableEnd);
+    for (PitchPoint& p : n.curve) p.time = f (p.time);
+    if (! n.drift.empty())
+    {
+        const std::vector<PitchPoint> old = n.drift;
+        const double a = f (old.front().time), b = f (old.back().time);
+        const size_t cnt = (size_t) std::max (1.0, std::floor ((b - a) / kDriftStep + 1e-9) + 1.0);
+        n.drift.clear();
+        for (size_t i = 0; i < cnt; ++i)
+        {
+            const double t = a + (double) i * kDriftStep;
+            const float v = n.originalCentre + driftSlowAt ([&old] (uint32_t q) { return old[q].midi; }, (uint32_t) old.size(), old.front().time, n.originalCentre, std::min (finv (t), old.back().time));
+            n.drift.push_back ({ t, v, 0.0f });
+        }
+    }
+    if (n.drawn.size() >= 2)
+    {
+        const std::vector<PitchPoint> old = n.drawn;
+        const long g0 = (long) std::ceil (f (old.front().time) / kDriftStep - 1e-9), g1 = (long) std::floor (f (old.back().time) / kDriftStep + 1e-9);
+        n.drawn.clear();
+        for (long g = g0; g <= g1; ++g)
+        {
+            float v = 0.0f;
+            drawnAt ([&old] (uint32_t q) { return old[q].midi; }, (uint32_t) old.size(), old.front().time, std::max (old.front().time, std::min (old.back().time, finv ((double) g * kDriftStep))), v);
+            n.drawn.push_back ({ (double) g * kDriftStep, v, 0.0f });
+        }
+        if (n.drawn.size() < 2) n.drawn.clear();
+    }
+    n.fx.tiltAnchor = f (n.fx.tiltAnchor);
+    n.fx.tilt = (float) (n.fx.tilt / k);
+    n.fx.fadeIn = (float) (n.fx.fadeIn * k); n.fx.fadeOut = (float) (n.fx.fadeOut * k);
+    n.fx.transIn = (float) (n.fx.transIn * k); n.fx.transOut = (float) (n.fx.transOut * k);
+    n.vibratoRateHz = (float) (n.vibratoRateHz / k);
+    n.start = os; n.end = oe;
+    n.timeIn = n.timeOut = 0.0;
+}
+
+uint64_t fnvMix (uint64_t h, double v) { uint64_t b; std::memcpy (&b, &v, 8); for (int i = 0; i < 8; ++i) { h ^= (b >> (8 * i)) & 0xff; h *= 1099511628211ull; } return h; }
+}
+
+void NoteSession::rebuildTimingMap() const
+{
+    if (timingMapRev_ == revision_) return;
+    timingMapRev_ = revision_;
+    timingMap_.clear();
+    warped_.clear();
+    struct Pt { double src, out; };
+    std::vector<Pt> pts;
+    uint64_t sig = 1469598103934665603ull;
+    for (const Note& n : notes_)
+        if (n.isTimed() && n.end > n.start)
+        {
+            pts.push_back ({ n.start, n.outStart() });
+            pts.push_back ({ n.end, n.outEnd() });
+            sig = fnvMix (fnvMix (fnvMix (fnvMix (fnvMix (sig, (double) n.id), n.start), n.end), n.timeIn), n.timeOut);
+        }
+    timingSig_ = sig;
+    if (pts.empty()) return;
+    std::sort (pts.begin(), pts.end(), [] (const Pt& a, const Pt& b) { return a.src < b.src || (a.src == b.src && a.out < b.out); });
+    // identity anchors: the nearest untimed note boundary outside the cluster (<= 1 s away), else 0.3 s
+    auto identityBefore = [this] (double lo)
+    {
+        double best = lo - 0.3;
+        for (const Note& n : notes_)
+            if (! n.isTimed() && n.end <= lo - 0.002 && n.end >= lo - 1.0) best = std::max (best, n.end);
+        return std::min (best, lo - 0.002);
+    };
+    auto identityAfter = [this] (double hi)
+    {
+        double best = hi + 0.3;
+        for (const Note& n : notes_)
+            if (! n.isTimed() && n.start >= hi + 0.002 && n.start <= hi + 1.0) best = std::min (best, n.start);
+        return std::max (best, hi + 0.002);
+    };
+    size_t i = 0;
+    while (i < pts.size())
+    {
+        const double lo = identityBefore (std::min (pts[i].src, pts[i].out));
+        size_t j = i;
+        double hi = std::max (pts[i].src, pts[i].out), hiId = identityAfter (hi);
+        while (j + 1 < pts.size() && std::min (pts[j + 1].src, pts[j + 1].out) < hiId)
+        {
+            ++j;
+            hi = std::max (hi, std::max (pts[j].src, pts[j].out));
+            hiId = identityAfter (hi);
+        }
+        if (! timingMap_.empty() && lo <= timingMap_.x.back())
+        {   // overlaps the previous cluster's identity end: continue it
+            timingMap_.x.pop_back(); timingMap_.y.pop_back();
+        }
+        else timingMap_.add (lo, lo);
+        for (size_t k = i; k <= j; ++k) timingMap_.add (pts[k].out, pts[k].src);   // non-monotonic ones are dropped
+        timingMap_.add (hiId, hiId);
+        i = j + 1;
+    }
+    // warped ranges: between consecutive identity anchors that enclose non-identity ones
+    {
+        const auto& X = timingMap_.x; const auto& Y = timingMap_.y;
+        size_t a = 0;
+        while (a < X.size())
+        {
+            size_t b = a + 1;
+            bool warpedSeg = false;
+            while (b < X.size() && std::fabs (X[b] - Y[b]) > 1.0e-9) { warpedSeg = true; ++b; }
+            if (b < X.size() && warpedSeg) warped_.push_back ({ X[a], X[b] });
+            a = b;
+        }
+    }
+    if (timingMap_.isIdentity (1.0e-9)) { timingMap_.clear(); warped_.clear(); }
+}
+
+const PiecewiseMap& NoteSession::timingMap() const { rebuildTimingMap(); return timingMap_; }
+std::vector<std::pair<double, double>> NoteSession::warpedRanges() const { rebuildTimingMap(); return warped_; }
+uint64_t NoteSession::timingRevision() const { rebuildTimingMap(); return timingSig_; }
+
+bool NoteSession::hasTiming() const
+{
+    for (const Note& n : notes_) if (n.isTimed()) return true;
+    return false;
+}
+
+bool NoteSession::setTiming (uint32_t id, double os, double oe)
+{
+    Note* nt = find (id);
+    if (nt == nullptr || ! std::isfinite (os) || ! std::isfinite (oe)) return false;
+    const double len = nt->end - nt->start;
+    if (! (len > 0.0)) return false;
+    const double kInfT = 1.0e18;
+    Note* prev = nullptr;
+    Note* next = nullptr;
+    for (Note& n : notes_)
+    {
+        if (&n == nt || n.voice != nt->voice) continue;
+        if (n.end <= nt->start + 1.0e-6 && (prev == nullptr || n.end > prev->end)) prev = &n;
+        if (n.start >= nt->end - 1.0e-6 && (next == nullptr || n.start < next->start)) next = &n;
+    }
+    const double curS = nt->outStart(), curE = nt->outEnd();
+    const bool prevAtt = prev != nullptr && nt->start - prev->end <= kAttachGap;
+    const bool nextAtt = next != nullptr && next->start - nt->end <= kAttachGap;
+    const double gapP = prevAtt ? curS - prev->outEnd() : 0.0;
+    const double gapN = nextAtt ? next->outStart() - curE : 0.0;
+    auto minLen = [] (double l) { return std::max (0.02, 0.25 * l); };
+    // allowed range of the new out start (prev) and out end (next)
+    double sLo = 0.0, sHi = kInfT, eLo = -kInfT, eHi = kInfT;
+    if (prev != nullptr)
+    {
+        if (prevAtt) { sLo = prev->outStart() + minLen (prev->length()) + gapP; sHi = prev->outStart() + 4.0 * prev->length() + gapP; }
+        else sLo = std::max (sLo, prev->outEnd() + 0.01);
+    }
+    if (next != nullptr)
+    {
+        if (nextAtt) { eLo = next->outEnd() - 4.0 * next->length() - gapN; eHi = next->outEnd() - minLen (next->length()) - gapN; }
+        else eHi = next->outStart() - 0.01;
+    }
+    if (std::fabs ((os - curS) - (oe - curE)) < 1.0e-9)
+    {   // a move: one delta for both ends
+        const double dLo = std::max (sLo - curS, eLo - curE), dHi = std::min (sHi - curS, eHi - curE);
+        double d = os - curS;
+        d = dLo > dHi ? 0.0 : std::min (std::max (d, dLo), dHi);
+        os = curS + d; oe = curE + d;
+    }
+    else
+    {
+        const double mn = minLen (len), mx = 4.0 * len;
+        if (os != curS) os = std::min (std::max (os, std::max (sLo, oe - mx)), std::min (sHi, oe - mn));
+        if (oe != curE) oe = std::min (std::max (oe, std::max (eLo, os + mn)), std::min (eHi, os + mx));
+        if (! (oe - os >= mn - 1.0e-9 && oe - os <= mx + 1.0e-9)) return false;
+    }
+    auto clean = [] (double v) { return std::fabs (v) < 1.0e-9 ? 0.0 : v; };
+    nt->timeIn = clean (os - nt->start);
+    nt->timeOut = clean (oe - nt->end);
+    if (prevAtt) prev->timeOut = clean ((os - gapP) - prev->end);
+    if (nextAtt) next->timeIn = clean ((oe + gapN) - next->start);
+    touch();
+    return true;
+}
+
+bool NoteSession::resetTiming (uint32_t id)
+{
+    const Note* n = findNote (id);
+    if (n == nullptr) return false;
+    if (! n->isTimed()) return true;
+    const double s = n->start, e = n->end;
+    if (! setTiming (id, s, e)) return false;
+    if (Note* m = find (id)) { m->timeIn = m->timeOut = 0.0; }
+    touch();
+    return true;
+}
+
+void NoteSession::warp (const PiecewiseMap& w)
+{
+    if (w.empty() || w.isIdentity (1.0e-12)) return;
+    // frames
+    for (CaptureFrame& f : frames_) f.time = quantTime (w.map (f.time));
+    // waveform: every new bin takes the old bin under its centre
+    {
+        std::vector<std::pair<int64_t, int64_t>> runs;   // old bin runs
+        for (const auto& [ci, c] : wave_)
+            for (int i = 0; i < kChunk; ++i)
+            {
+                if (c.v[(size_t) (2 * i)] > c.v[(size_t) (2 * i + 1)]) continue;
+                const int64_t k = ci * kChunk + i;
+                if (! runs.empty() && runs.back().second + 1 == k) runs.back().second = k;
+                else runs.push_back ({ k, k });
+            }
+        auto codeAt = [this] (int64_t k, int8_t& mn, int8_t& mx)
+        {
+            auto it = wave_.find (floorDiv (k, kChunk));
+            if (it == wave_.end()) { mn = 127; mx = -127; return; }
+            const int i = (int) (k - it->first * kChunk);
+            mn = it->second.v[(size_t) (2 * i)]; mx = it->second.v[(size_t) (2 * i + 1)];
+        };
+        struct NewRun { int64_t k0; std::vector<int8_t> codes; };
+        std::vector<NewRun> out;
+        for (const auto& r : runs)
+        {
+            const double a = w.map ((double) r.first / kWaveBinsPerSecond), b = w.map ((double) (r.second + 1) / kWaveBinsPerSecond);
+            const int64_t n0 = (int64_t) std::floor (a * kWaveBinsPerSecond + 1e-6), n1 = (int64_t) std::ceil (b * kWaveBinsPerSecond - 1e-6) - 1;
+            if (n1 < n0) continue;
+            NewRun nr { n0, std::vector<int8_t> ((size_t) (2 * (n1 - n0 + 1))) };
+            for (int64_t k = n0; k <= n1; ++k)
+            {
+                int64_t ok = (int64_t) std::floor (w.inverse (((double) k + 0.5) / kWaveBinsPerSecond) * kWaveBinsPerSecond);
+                ok = std::min (std::max (ok, r.first), r.second);
+                codeAt (ok, nr.codes[(size_t) (2 * (k - n0))], nr.codes[(size_t) (2 * (k - n0) + 1)]);
+            }
+            out.push_back (std::move (nr));
+        }
+        wave_.clear(); waveValid_ = 0;
+        for (const NewRun& nr : out) writeWave (nr.k0, nr.k0 + (int64_t) nr.codes.size() / 2 - 1, nr.codes.data());
+    }
+    // notes
+    for (Note& n : notes_)
+    {
+        const double os = w.map (n.outStart()), oe = w.map (n.outEnd());
+        const double ns = w.map (n.start), ne = w.map (n.end);
+        const double rate = n.end > n.start ? (ne - ns) / (n.end - n.start) : 1.0;
+        n.stableStart = w.map (n.stableStart); n.stableEnd = w.map (n.stableEnd);
+        for (PitchPoint& p : n.curve) p.time = quantTime (w.map (p.time));
+        if (! n.drift.empty())
+        {
+            const std::vector<PitchPoint> old = n.drift;
+            const double a = w.map (old.front().time), b = w.map (old.back().time);
+            const size_t cnt = (size_t) std::max (1.0, std::floor ((b - a) / kDriftStep + 1e-9) + 1.0);
+            n.drift.clear();
+            for (size_t i = 0; i < cnt; ++i)
+            {
+                const double t = a + (double) i * kDriftStep;
+                const double src = std::min (w.inverse (t), old.back().time);
+                n.drift.push_back ({ t, n.originalCentre + driftSlowAt ([&old] (uint32_t q) { return old[q].midi; }, (uint32_t) old.size(), old.front().time, n.originalCentre, src), curveAmpAt (n.curve, t) });
+            }
+        }
+        if (n.drawn.size() >= 2)
+        {
+            const std::vector<PitchPoint> old = n.drawn;
+            const long g0 = (long) std::ceil (w.map (old.front().time) / kDriftStep - 1e-9), g1 = (long) std::floor (w.map (old.back().time) / kDriftStep + 1e-9);
+            n.drawn.clear();
+            for (long g = g0; g <= g1; ++g)
+            {
+                float v = 0.0f;
+                drawnAt ([&old] (uint32_t q) { return old[q].midi; }, (uint32_t) old.size(), old.front().time,
+                         std::max (old.front().time, std::min (old.back().time, w.inverse ((double) g * kDriftStep))), v);
+                n.drawn.push_back ({ (double) g * kDriftStep, v, 0.0f });
+            }
+            if (n.drawn.size() < 2) n.drawn.clear();
+        }
+        n.fx.tilt = (float) (n.fx.tilt / std::max (1.0e-6, w.slopeAt (n.fx.tiltAnchor)));
+        n.fx.tiltAnchor = w.map (n.fx.tiltAnchor);
+        n.fx.fadeIn = (float) (n.fx.fadeIn * rate); n.fx.fadeOut = (float) (n.fx.fadeOut * rate);
+        n.fx.transIn = (float) (n.fx.transIn * rate); n.fx.transOut = (float) (n.fx.transOut * rate);
+        if (rate > 0.0) n.vibratoRateHz = (float) (n.vibratoRateHz / rate);
+        n.start = ns; n.end = ne;
+        n.timeIn = std::fabs (os - ns) < 1.0e-9 ? 0.0 : os - ns;
+        n.timeOut = std::fabs (oe - ne) < 1.0e-9 ? 0.0 : oe - ne;
+    }
+    sortNotes();
+    for (auto& c : coverage_) { c.first = w.map (c.first); c.second = w.map (c.second); }
+    ++coverageRevision_;
+    if (dirty_) { dirty0_ = w.map (dirty0_); dirty1_ = w.map (dirty1_); }
+    takeOpen_ = false; waveTakeOpen_ = false;
+    touchMaterial();
+}
+
+void NoteSession::extractMaterial (double t0, double t1, std::vector<CaptureFrame>& fr, std::vector<WaveBin>& bins) const
+{
+    fr.clear(); bins.clear();
+    for (size_t i = firstFrameAtOrAfter (t0); i < frames_.size() && frames_[i].time <= t1; ++i) fr.push_back (frames_[i]);
+    const int64_t k0 = (int64_t) std::ceil (t0 * kWaveBinsPerSecond - 1e-6), k1 = (int64_t) std::floor (t1 * kWaveBinsPerSecond + 1e-6) - 1;
+    for (int64_t k = k0; k <= k1; ++k)
+    {
+        auto it = wave_.find (floorDiv (k, kChunk));
+        if (it == wave_.end()) { k = (floorDiv (k, kChunk) + 1) * kChunk - 1; continue; }
+        const int i = (int) (k - it->first * kChunk);
+        const int8_t mn = it->second.v[(size_t) (2 * i)], mx = it->second.v[(size_t) (2 * i + 1)];
+        if (mn > mx) continue;
+        bins.push_back ({ k, decodeLevel (mn), decodeLevel (mx) });
+    }
+}
+
 
 } // namespace polytune::notes

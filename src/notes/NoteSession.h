@@ -10,6 +10,7 @@
 // =====================================================================================
 #include "OverrideTable.h"
 #include "PitchCapture.h"
+#include "TimeMap.h"
 
 #include <array>
 #include <cstdint>
@@ -55,6 +56,20 @@ struct Note
     NoteFx fx;                     // amplitude, fades, formant, transition, tilt, vibrato, octave fix
     std::vector<PitchPoint> drawn; // DRAW tool: the wanted pitch (absolute MIDI) on a uniform kDriftStep
                                    // grid (drawn[k].time = drawn[0].time + k * kDriftStep); empty = none
+    // ---- timing edits (v5, TIME tool) -------------------------------------------------------
+    // The note is HEARD over [start + timeIn, end + timeOut] on the song timeline ("out" time) while
+    // its audio, curve, drift and drawn curve stay where they were captured ("source" time). 0 / 0 =
+    // not moved. The plugin plays a timed section from the stored audio, time-stretched (WSOLA).
+    double timeIn = 0.0, timeOut = 0.0;
+    bool isTimed() const { return timeIn != 0.0 || timeOut != 0.0; }
+    double outStart() const { return start + timeIn; }
+    double outEnd() const { return end + timeOut; }
+    // Source time -> out time, linear over the note (its own timing edit).
+    double outOf (double t) const
+    {
+        const double len = end - start;
+        return len > 1.0e-9 ? outStart() + (t - start) * (outEnd() - outStart()) / len : t + timeIn;
+    }
 
     double length() const { return end - start; }
     // slow(t) = drift(t) - originalCentre, interpolated; 0 outside the drift curve
@@ -85,7 +100,7 @@ struct Note
     bool isEdited() const
     {
         return state != NoteState::Auto || editedPitch != originalCentre || modScale != 1.0f || driftScale != 1.0f
-            || ! fx.isDefault() || ! drawn.empty();
+            || ! fx.isDefault() || ! drawn.empty() || isTimed();
     }
 };
 
@@ -290,6 +305,37 @@ public:
     // A rough detection confidence 0..1 from how continuous and smooth the captured curve is.
     static float noteConfidence (const Note& n);
 
+    // ---- timing edits (TIME tool) ----------------------------------------------------------------
+    // Sets where the note is heard (out time). Melodyne-style: a neighbour in the same lane that is
+    // attached (original gap <= kAttachGap) keeps its gap, so its near end follows and it is
+    // stretched / compressed; a detached neighbour keeps its place and the gap absorbs the move.
+    // Clamped so every affected note keeps 0.25x .. 4x its length (and >= 20 ms) and nothing
+    // crosses a neighbour. Returns false for an unknown id; the applied times are in
+    // findNote(id)->outStart() / outEnd().
+    bool setTiming (uint32_t id, double outStart, double outEnd);
+    bool moveTiming (uint32_t id, double delta) { const Note* n = findNote (id); return n != nullptr && setTiming (id, n->outStart() + delta, n->outEnd() + delta); }
+    bool resetTiming (uint32_t id);                    // also resets the neighbours it moved
+    bool hasTiming() const;                            // any note timed
+    static constexpr double kAttachGap = 0.15;
+    // out time -> source time, built from the timed notes (identity where nothing is timed). Each
+    // cluster of timed notes is bracketed by identity anchors (at the nearest untimed note boundary,
+    // at most 0.3 s away), so material outside the clusters is untouched.
+    const PiecewiseMap& timingMap() const;
+    double toOut (double src) const { return timingMap().inverse (src); }
+    double toSrc (double out) const { return timingMap().map (out); }
+    // Out-time ranges where the timing map is not the identity (sorted, disjoint).
+    std::vector<std::pair<double, double>> warpedRanges() const;
+    // Changes whenever a timing edit changes (cheap check for the plugin's playback plan).
+    uint64_t timingRevision() const;
+
+    // ---- warping material (B5 tempo lock) ---------------------------------------------------------
+    // Moves everything (frames, waveform, notes with their edits and timing, coverage) through the
+    // monotonic map oldTime -> newTime. Notes are re-analysed at their new length (edits are kept as
+    // absolute pitches). The undo history no longer applies afterwards (material revision).
+    void warp (const PiecewiseMap& oldToNew);
+    // Frames and waveform bins in [t0, t1] (for takes).
+    void extractMaterial (double t0, double t1, std::vector<CaptureFrame>& frames, std::vector<WaveBin>& bins) const;
+
     // ---- undo / redo -------------------------------------------------------------------------
     EditState editState() const;
     // Restores notes, ids and detail. Frames/waveform are untouched. Notes whose time span no
@@ -319,8 +365,8 @@ public:
     void importMaterial (double t0, double t1, const std::vector<CaptureFrame>& frames, const std::vector<WaveBin>& bins);
 
     // ---- persistence --------------------------------------------------------------------
-    std::string serialize() const;                     // versioned compact binary (v4)
-    bool deserialize (const std::string& data);       // v1 .. v4; false (session unchanged) on bad data
+    std::string serialize() const;                     // versioned compact binary (v5)
+    bool deserialize (const std::string& data);       // v1 .. v5; false (session unchanged) on bad data
                                                        // (v1/v2 load with the default detail)
 
     // ---- realtime table -----------------------------------------------------------------
@@ -375,6 +421,11 @@ private:
     uint64_t materialRevision_ = 0;
     std::vector<std::pair<double, double>> coverage_;
     uint64_t coverageRevision_ = 0;
+    // timing map cache (rebuilt when revision_ changed)
+    mutable PiecewiseMap timingMap_;
+    mutable std::vector<std::pair<double, double>> warped_;
+    mutable uint64_t timingMapRev_ = ~uint64_t (0), timingSig_ = 0;
+    void rebuildTimingMap() const;
 };
 
 // Computes a note's analysis fields (stableStart/End, originalCentre, drift, vibrato, peakAmp)
