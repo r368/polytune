@@ -83,12 +83,39 @@ These live in the Note Editor: the **CHORDS** lane above the notes, and the **MI
 **MATCH TO LEAD (backing vocals).** On a backing vocal's PolyTune, choose the **LEAD** (another PolyTune in the group), select the backing notes (or none = all) and press **MATCH TO LEAD**. Each note is matched with the lead note it overlaps most; notes without one are left alone.
 - **PITCH**: the note's centre goes to the lead note as it sounds (its edits, or its auto-tune) plus the **INTERVAL**: *Unison*, *Keep interval* (the interval the two were sung at, counted in scale steps, so a third stays a diatonic third of the corrected lead), or a fixed diatonic interval (3rd, 4th, 5th, 6th or octave, above or below), for example *3rd below* is a major or minor third, as the key needs.
 - **DRIFT** and **VIBRATO**: with both on, the backing note copies the lead's whole pitch line (drift and vibrato) over the steady part of both notes. DRIFT alone copies the lead's slow drift and keeps the backing's own vibrato. VIBRATO alone sets the backing's vibrato to the lead's depth and rate.
-- **TIMING** is greyed out: moving notes in time needs the timing-edit tools, which are not in this build yet.
+- **TIMING**: each backing note also starts and ends with its lead note (as heard, so the lead's own timing edits count). It is a timing edit like the TIME tool's: the note plays time-stretched from the captured audio.
 - It is one undo step.
 
 **BATCH.** Pick a **KEY** and scale, **SNAP TO SCALE** (or a **CENTER** amount) and a **DRIFT** amount.
 - **BATCH APPLY (THIS + LINKED)** sets that key and scale and corrects every note on this track and on every track in its LINK group at once. Only this track's part can be undone from this track's editor.
-- **BATCH FILES...**: choose any number of audio files, then an output folder. Each file is analysed like IMPORT AUDIO, corrected with the preset, rendered with PolyTune's current settings and saved as *<name> (PolyTune).wav* (24-bit, mono, at the file's sample rate). It runs in the background with a progress bar. **CANCEL** stops it (finished files stay, no half-written files are left).
+- **BATCH FILES...**: choose any number of audio files, then an output folder. Each file is analysed like IMPORT AUDIO, corrected with the preset, rendered with PolyTune's current settings and saved as *<name> (PolyTune).wav* (24-bit, mono, at the file's sample rate). It runs in the background with a progress bar. **CANCEL** stops it (finished files stay, no half-written files are left). With **RENDER HQ** on (TIMING & TAKES), the files are rendered with the high-quality engine.
+
+## Timing, takes and tracking
+
+These are in the Note Editor too: the **TIME** tool in the tool box, the **TAKES** lane under the notes, and the **TIMING & TAKES** section of the inspector.
+
+**TIME tool (key I): move and stretch notes.**
+- Drag the middle of a note to move it in time (all the selected notes move together). Drag the left or right edge (the outer 8 px) to move its start or end: the note is stretched or squeezed, and its pitch stays the same.
+- A neighbour that touches the note (gap of 0.15 s or less) follows: its near end moves with it, so nothing overlaps and no gap opens. A neighbour further away stays where it is. Notes keep between 0.25x and 4x their length.
+- A moved note is drawn where it will be heard, with a cyan bar above it and a dashed outline where it was sung. **Double-click** a note with TIME (or press **RESET TIMING**) to put it back. Each drag is one undo step.
+- How it sounds: the edited stretch of the song plays from PolyTune's captured audio, time-stretched (WSOLA), instead of the DAW's audio. Everything else passes as before, with the same latency. A project with no timing edits sounds exactly as before. Exports, RENDER and in-plugin playback include the timing too.
+
+**Takes and comping.**
+- Turn **NEW TAKES** on. **CAPTURE** becomes **CAPTURE TAKE**: press it and play the DAW. What you sing is recorded as a new take (Take 2, 3, ...) instead of replacing the notes. The earlier performance is kept as a take. AUTO CAPTURE pauses while a take is armed.
+- The **TAKES** lane shows which take plays where. The newest take plays by default: it is what the DAW plays, so it is not played from the store.
+- Click a section in the lane (or select notes and press **TAKE...**) and choose a take. That take's notes appear in the editor and its audio plays from the store for that section (or for the selected notes' time range), with 5 ms crossfades. A chosen section has a solid outline and "(chosen)". Each choice is one undo step: **UNDO** steps back through the note edits first and then through take choices.
+- Takes are saved with the project: the take list in the plug-in state, and their audio next to the captured audio (sidecar version 2). Projects saved by older versions still load.
+
+**TRACKING (record without the edits getting in the way).**
+- **TRACKING** (a plug-in parameter, *Tracking Mode*): **Off**: the edited notes play as usual. **Tuned (Low Latency)**: live auto-tune with the low-latency engine (288 samples instead of about 1056) and *no* note edits, so a new performance is never given the old take's edits. **Dry**: your input passes untouched, with no latency.
+- **WHEN** (*Tracking Mode When*): **Always**, or **While DAW Records**, which switches tracking on only while the DAW records and keeps the edits during playback. Some DAWs re-check the latency only when playback starts, so with this setting the latency change at record start may not be compensated until the next start.
+- While tracking, PolyTune still captures what you sing (AUTO CAPTURE, CAPTURE or CAPTURE TAKE), so the new performance gets its own notes.
+
+**LOCK TO BEATS (tempo changes).** With it on, PolyTune learns where the captured material sits in beats while the DAW plays (from the DAW's tempo and beat position, tempo maps included). When you later change the tempo (or the tempo map), the notes, their edits, the timing edits, the takes and the captured audio move to stay on their beats, and the stored audio is time-stretched to match. A section is moved once it is played at the new tempo. The beat map is saved with the project.
+
+**FOLLOW CLIPS (on by default).** If you move the audio clip in the DAW, PolyTune notices that the audio it hears no longer matches what it captured there, looks for that audio up to 30 s away, and moves the notes, edits, takes and captured audio with it. The status line says how far it moved them, and it is one undo step. It needs captured material to compare with, and it moves one captured section at a time as it is played.
+
+**RENDER HQ.** Exports, RENDER, the EXPORT tiles and BATCH FILES use the high-quality engine: a phase vocoder with an 8192-sample window. It is too slow to run live, and it is cleaner on held, shifted notes. In tests a mono vowel shifted up 3 semitones goes from -64.9 dB to -82.0 dB of distortion and noise; a pure sine from -30.5 dB to -82.5 dB. In Poly mode the larger window helps sustained vowels (-75.9 to -82.0 dB) but not pure sines or low notes (about the same, within 4 dB). Playback in the DAW is not changed.
 
 ## Controls
 
@@ -115,6 +142,7 @@ These live in the Note Editor: the **CHORDS** lane above the notes, and the **MI
 | Clip Guard | A peak limiter at −0.3 dBFS on the output, so nothing leaves the plugin clipped. It does nothing below that level. |
 | Stabilizer | 0 to 100 ms. A new target note must be held this long before the correction moves to it, so a wobbly voice sitting between two notes doesn't flip back and forth. 0 = off. |
 | Chord Targets | The live auto-tune follows the chord track: notes under a chord go to its chord tones (see *Working across tracks*). |
+| Tracking Mode / When | Off, Tuned (Low Latency) or Dry, Always or While DAW Records: record a new take without the Note Editor's edits (see *Timing, takes and tracking*). |
 | Detect Key / heatmap | The pink bars under the note strip show how long you've sung each note since **RESET**. **DETECT KEY** sets Key and Scale (major or minor) from that. |
 
 The third row of the AUTO-TUNE tab switches between **VIBRATO** (Create Vibrato) and **ADVANCED**:
@@ -172,7 +200,7 @@ cmake --build build --config Release
 
 The plugins end up in `build/PolyTune_artefacts/Release/`. To install them, copy `PolyTune.vst3` to `C:\Program Files\Common Files\VST3` on Windows or to `~/Library/Audio/Plug-Ins/VST3` on macOS, and copy `PolyTune.component` to `~/Library/Audio/Plug-Ins/Components`.
 
-The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process).
+The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process, and `PolyTuneTimelineHostTest` for timing edits, RENDER HQ, tracking, clip follow, lock to beats, takes and their UI).
 
 GitHub Actions (`.github/workflows/build.yml`) builds Windows and macOS on every push. You can download the results from the run's Artifacts.
 
