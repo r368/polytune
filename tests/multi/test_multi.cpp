@@ -4,7 +4,10 @@
 #include "../../src/notes/MidiGuide.h"
 #include "../../src/notes/MatchLead.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 #include <vector>
 
@@ -86,7 +89,10 @@ static void testChords()
     ChordRecorder rec;
     ChordTrack rt;
     auto ev = [] (double time, std::initializer_list<int> held) { HeldEvent e; e.time = time; for (int n : held) e.held[n >> 6] |= uint64_t (1) << (n & 63); return e; };
-    rec.feed (ev (0.0, { 60, 64, 67 }), rt);
+    rec.feed (ev (0.0, { 60 }), rt);               // pressed note by note ...
+    rec.feed (ev (0.01, { 60, 67 }), rt);
+    rec.feed (ev (0.02, { 60, 64, 67 }), rt);      // ... C from 0.0
+    rec.feed (ev (0.97, { 64, 67 }), rt);          // released note by note ...
     rec.feed (ev (0.98, {}), rt);                  // hands lifted ...
     rec.feed (ev (1.02, { 65, 69, 72 }), rt);      // ... 40 ms later the next chord: bridged
     rec.feed (ev (1.5, { 65, 69, 72, 74 }), rt);   // F + D = Dm7/F? -> a new chord

@@ -282,7 +282,8 @@ struct HeldEvent
 
 // Records chords from MIDI (CHORD REC). Feed held-note events in time order; finished chords are
 // written into the track (replacing what was there). A release shorter than bridgeGap between two
-// chords is bridged (hands lifted to change chords).
+// chords is bridged (hands lifted to change chords); a chord released note by note ends at its first
+// release, and one pressed note by note (within minLength) starts at its first note.
 class ChordRecorder
 {
 public:
@@ -303,14 +304,24 @@ public:
             if (open_ && pendingEnd_ < 0.0) pendingEnd_ = e.time;
             return;
         }
+        if (open_ && pcs != openPcs_ && (pcs & ~openPcs_) == 0)
+        {   // some notes of the open chord let go (a chord released note by note): a release, not a new chord
+            if (pendingEnd_ < 0.0) pendingEnd_ = e.time;
+            return;
+        }
+        if (open_ && pendingEnd_ < 0.0 && e.time - start_ < minLength && (openPcs_ & ~pcs) == 0)
+        {   // more notes of a chord being pressed one by one: the same chord, from its first note
+            root_ = r; quality_ = q; openPcs_ = pcs;
+            return;
+        }
         if (open_)
         {
             const bool same = r == root_ && q == quality_;
-            if (same && (pendingEnd_ < 0.0 || e.time - pendingEnd_ <= bridgeGap)) { pendingEnd_ = -1.0; return; }
+            if (same && (pendingEnd_ < 0.0 || e.time - pendingEnd_ <= bridgeGap)) { pendingEnd_ = -1.0; openPcs_ = pcs; return; }
             const double end = (pendingEnd_ >= 0.0 && e.time - pendingEnd_ > bridgeGap) ? pendingEnd_ : e.time;
             finish (end, track);
         }
-        open_ = true; start_ = e.time; root_ = r; quality_ = q; pendingEnd_ = -1.0;
+        open_ = true; start_ = e.time; root_ = r; quality_ = q; openPcs_ = pcs; pendingEnd_ = -1.0;
     }
     bool isOpen() const { return open_; }
     double openStart() const { return start_; }
@@ -324,6 +335,7 @@ private:
     bool open_ = false;
     double start_ = 0.0, pendingEnd_ = -1.0;
     int root_ = 0, quality_ = 0;
+    uint16_t openPcs_ = 0;
 };
 
 // Immutable copy of a chord track for the audio thread.
