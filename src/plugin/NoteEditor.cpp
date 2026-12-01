@@ -17,7 +17,7 @@ namespace
     juce::String centsText (float midi)
     {
         const int c = (int) std::lround ((midi - std::round (midi)) * 100.0f);
-        if (c == 0) return "±0c";
+        if (c == 0) return juce::String (juce::CharPointer_UTF8 ("\xc2\xb1" "0c"));
         return (c > 0 ? "+" : juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92"))) + juce::String (std::abs (c)) + "c";
     }
 
