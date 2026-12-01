@@ -202,14 +202,15 @@ void testOffIsBitExact()
     CharacterSettings s; s.gender = off.gender; s.brightness = off.brightness; s.breath = off.breath; s.grit = off.grit; s.nasal = off.nasal; s.width = off.width;
     check (std::string (off.name) == "Off" && s.neutral(), "preset Off = every control neutral");
 
-    // a control on, then off again: after the 0.1 s decay tail the output is bit-exact again
+    // a control on, then off again: once the controls have glided to neutral the output is bit-exact
+    // again, and the bypass (idle) takes over 20 ms later
     VoiceCharacter vc;
     vc.prepare (fs, false);
     std::vector<float> l (x), r (x);
     for (auto& q : r) q *= 0.5f;
     const std::vector<float> l0 (l), r0 (r);
     const int block = 256;
-    size_t firstExact = 0;
+    size_t firstExact = 0, firstIdle = 0;
     for (size_t pos = 0; pos + block <= l.size(); pos += block)
     {
         CharacterSettings cs;
@@ -220,9 +221,12 @@ void testOffIsBitExact()
                         && std::memcmp (r.data() + pos, r0.data() + pos, block * sizeof (float)) == 0;
         if (! exact) firstExact = 0;
         else if (firstExact == 0) firstExact = pos;
+        if (! vc.isIdle()) firstIdle = 0;
+        else if (firstIdle == 0) firstIdle = pos + block;
     }
-    std::printf ("    controls off at 0.400 s; bit-exact again from %.3f s (idle: %s)\n", firstExact / fs, vc.isIdle() ? "yes" : "no");
+    std::printf ("    controls off at 0.400 s; bit-exact again from %.3f s, idle (bypass) from %.3f s\n", firstExact / fs, firstIdle / fs);
     check (vc.isIdle() && firstExact > 0 && firstExact < (size_t) (0.6 * fs), "after turning the controls off, the output is bit-exact again within 0.2 s");
+    check (firstIdle > 0 && firstIdle <= (size_t) (0.6 * fs), "after turning the controls off, the bypass (idle) takes over within 0.2 s");
 }
 
 //==============================================================================

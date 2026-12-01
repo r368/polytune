@@ -42,8 +42,9 @@
 //  applied when the output reaches that time.
 //
 //  Default / Off: with every control at its neutral value process() returns without touching the buffer
-//  (bit-exact). After the controls return to neutral the filters run on for 0.1 s with neutral settings
-//  (their states decay), then the bypass takes over again.
+//  (bit-exact). A stage at its neutral value is an exact identity that copies its input (no x * 1 + 0 * y
+//  arithmetic, so a fused multiply-add cannot leave 1-ulp differences); after the controls return to
+//  neutral the chain runs on for 20 ms (the filter states drain to exactly 0), then the bypass takes over.
 //  Real-time: everything is allocated in prepare(); process() does not allocate, lock or call the OS.
 // =====================================================================================
 
@@ -161,7 +162,7 @@ public:
         gateOff = 1.0f / (float) (0.020 * fs);
         warpRamp = 1.0f / (float) (0.008 * fs);
         f0A = 1.0f - (float) std::exp (-1.0 / (0.004 * fs));
-        tailLen = (int) std::lround (0.1 * fs);
+        tailLen = (int) std::lround (0.02 * fs);
         designNoiseHp();
         prepared = true;
         reset();
@@ -264,7 +265,7 @@ public:
                 if (warpActive)
                 {
                     if (warpPhase % kFirStep == 0) updateFirCur();
-                    for (int c = 0; c < numCh; ++c) x[c] = warpFir (c, x[c]);
+                    for (int c = 0; c < numCh; ++c) x[c] = warpFir (c, x[c]);   // (copies x when the FIR is the identity)
                 }
 
                 // ---- grit: AM at f0 / 2 ----
@@ -274,18 +275,22 @@ public:
                     for (int c = 0; c < numCh; ++c) x[c] *= am;
                 }
 
-                // ---- nasal resonance and tilt ----
+                // ---- nasal resonance and tilt (skipped, x copied, once at 0 and their states have drained) ----
                 for (int c = 0; c < numCh; ++c)
                 {
                     float y = x[c];
                     Biquad& b = peak[(size_t) c];
-                    const float o = b.b0 * y + b.z1;
-                    b.z1 = b.b1 * y - b.a1 * o + b.z2;
-                    b.z2 = b.b2 * y - b.a2 * o;
-                    y = o;
+                    if (coefNasal != 0.0f || b.z1 != 0.0f || b.z2 != 0.0f)
+                    {
+                        const float o = b.b0 * y + b.z1;
+                        b.z1 = b.b1 * y - b.a1 * o + b.z2;
+                        b.z2 = b.b2 * y - b.a2 * o;
+                        y = o;
+                    }
                     for (int k = 0; k < kTiltStages; ++k)
                     {
                         OnePole& f = shelf[(size_t) c][(size_t) k];
+                        if (coefTilt == 0.0f && f.z == 0.0f) continue;
                         const float t = f.b0 * y + f.z;
                         f.z = f.b1 * y - f.a1 * t;
                         y = t;
@@ -357,6 +362,7 @@ private:
         warpActive = false;
         std::fill (firA.begin(), firA.end(), 0.0f); std::fill (firB.begin(), firB.end(), 0.0f);
         std::fill (firCur.begin(), firCur.end(), 0.0f);
+        firCurIdentity = true;
         if (! firA.empty()) { firA[0] = 1.0f; firB[0] = 1.0f; firCur[0] = 1.0f; }
         firOld = &firA; firNew = &firB;
         for (auto& h : hist) std::fill (h.begin(), h.end(), 0.0f);
@@ -420,6 +426,8 @@ private:
         const float* hn = firNew->data();
         float* hc = firCur.data();
         for (int j = 0; j < firLen; ++j) hc[j] = ho[j] + (hn[j] - ho[j]) * a;
+        firCurIdentity = hc[0] == 1.0f;
+        for (int j = 1; j < firLen && firCurIdentity; ++j) firCurIdentity = hc[j] == 0.0f;
     }
 
     float warpFir (int c, float x) noexcept
@@ -428,6 +436,7 @@ private:
         const int L = firLen;
         const int p = histPos[(size_t) c];
         h[(size_t) p] = x; h[(size_t) (p + L)] = x;   // mirrored: h[p .. p + L) is the newest-first window
+        if (firCurIdentity) { histPos[(size_t) c] = p == 0 ? L - 1 : p - 1; return x; }   // the identity: x exactly
         const float* xs = h.data() + p;               // xs[j] = x[n - j]
         const float* hc = firCur.data();
         float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -628,7 +637,8 @@ private:
             const double den = 1.0 + wp;
             double b0 = sA * (1.0 + wz) / den, b1 = sA * (wz - 1.0) / den;
             const double a1 = (wp - 1.0) / den;
-            if (dbPerOct == 0.0f) { b0 = 1.0; b1 = a1; }
+            double a1c = a1;
+            if (dbPerOct == 0.0f) { b0 = 1.0; b1 = 0.0; a1c = 0.0; }   // exact identity (see designNasal)
             else
             {
                 const double nr = b0 + b1 * std::cos (w1k), ni = -b1 * std::sin (w1k);
@@ -638,7 +648,7 @@ private:
             for (int c = 0; c < kMaxCh; ++c)
             {
                 OnePole& f = shelf[(size_t) c][(size_t) k];
-                f.b0 = (float) b0; f.b1 = (float) b1; f.a1 = (float) a1;
+                f.b0 = (float) b0; f.b1 = (float) b1; f.a1 = (float) a1c;
             }
         }
         if (dbPerOct != 0.0f && g1k > 0.0)
@@ -652,6 +662,12 @@ private:
     void designNasal (float db) noexcept
     {
         coefNasal = db;
+        if (db == 0.0f)
+        {   // exactly the identity: a peak of 0 dB as b == a cancels only if b1 * y - a1 * o rounds to 0,
+            // which a fused multiply-add (e.g. Apple clang on arm64) does not guarantee
+            for (auto& b : peak) { b.b0 = 1.0f; b.b1 = b.b2 = b.a1 = b.a2 = 0.0f; }
+            return;
+        }
         const double A = std::pow (10.0, (double) db / 40.0);
         double f = CharacterSettings::kNasalHz; if (f > 0.4 * fs) f = 0.4 * fs;
         const double w0 = 2.0 * kPiD * f / fs, cw = std::cos (w0), alpha = std::sin (w0) / (2.0 * (double) CharacterSettings::kNasalQ);
@@ -707,6 +723,7 @@ private:
     int nfft = 2048, firLen = 288, warpHop = 480, warpPhase = 0;
     std::array<int, kMaxCh> histPos {};
     bool warpActive = false;
+    bool firCurIdentity = true;   // firCur is exactly { 1, 0, 0, ... }
     std::vector<float> fBuf, fRe, fIm, specLog, envLog, ratioLog, firA, firB, firCur;
     std::vector<float>* firOld = &firA;
     std::vector<float>* firNew = &firB;
