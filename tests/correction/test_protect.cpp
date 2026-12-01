@@ -9,6 +9,7 @@
 #include "../../src/dsp/PolyTuner.h"
 #include "audio_util.h"
 
+#include <algorithm>
 #include <memory>
 
 using namespace tu;
@@ -276,6 +277,43 @@ void octaveTests (const char* name, Make make)
     const double down = octaveErrors (make, leap, 57.0, true, 1.8, 2.35);
     std::printf ("  true octave leaps with the guard on: frames off-octave after the leap up %.1f %%, after the leap down %.1f %%\n", 100 * up, 100 * down);
     check (up < 0.01 && down < 0.01, std::string (name) + ": real octave leaps up and down are still followed");
+    // ordinary chords: the guard must not remove or move notes (poly). Detected note sets per frame with
+    // the guard on and off must agree.
+    if (std::string (name) == "PolyTuner")
+    {
+        const std::vector<std::vector<double>> chords { { 48.3, 52.1, 55.2 }, { 48.3, 55.2, 64.1 }, { 45.2, 52.3, 61.1, 69.25 }, { 43.1, 50.2, 59.3, 62.2, 66.1 } };
+        int agree = 0, total = 0;
+        for (const auto& c : chords)
+        {
+            std::vector<float> x ((size_t) (1.5 * fs), 0.0f);
+            unsigned seed = 1;
+            for (double m : c) { auto h = harmonic (fs, 1.5, [m] (double) { return m; }, 10, seed++); for (size_t i = 0; i < x.size(); ++i) x[i] += 0.2f * h[i]; }
+            std::vector<std::vector<int>> sets[2];
+            for (int g = 0; g < 2; ++g)
+            {
+                auto e = make(); e->prepare (fs, 512);
+                polytune::TunerParams p; p.octaveGuard = g == 1; p.retuneMs = 0.0f;
+                std::vector<float> buf (x);
+                for (size_t pos = 0; pos + 256 <= buf.size(); pos += 256)
+                {
+                    e->process (buf.data() + pos, 256, p);
+                    if ((double) pos / fs < 0.3) continue;
+                    float d[8], t[8];
+                    const int k = e->getDetected (d, t, 8);
+                    std::vector<int> s;
+                    for (int i = 0; i < k; ++i) if (std::isfinite (d[i])) s.push_back ((int) std::lround (d[i]));
+                    std::sort (s.begin(), s.end());
+                    sets[g].push_back (s);
+                }
+            }
+            int a = 0;
+            for (size_t i = 0; i < sets[0].size(); ++i) if (sets[0][i] == sets[1][i]) ++a;
+            std::printf ("  chord of %d notes: guard on and off detect the same notes in %d / %d frames (%d notes found)\n",
+                         (int) c.size(), a, (int) sets[0].size(), sets[0].empty() ? 0 : (int) sets[0].back().size());
+            agree += a; total += (int) sets[0].size();
+        }
+        check (agree >= total * 98 / 100, std::string (name) + ": the guard leaves ordinary chords alone (same notes detected)");
+    }
     double conf = 0;
     auto steady = vowel (fs, 1.0, [] (double) { return 60.0; });
     normalisePeak (steady, 0.5);

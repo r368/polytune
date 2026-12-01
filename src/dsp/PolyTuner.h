@@ -23,8 +23,11 @@
 //     delayed input (bit-similar); overlap-add crossfades the boundaries over the window length.
 //   * octaveGuard: a new pitch an octave (or two) away from an established voice must clearly beat
 //     the voice's own pitch: a higher octave is rejected while the voice's pitch scores >= 60 % of it
-//     (weak fundamental, strong 2nd harmonic), a lower octave is rejected while its odd partials are
-//     weak (< 45 % of its score: subharmonic / fry) or the voice's pitch scores >= 60 % of it.
+//     and the voice's fundamental is weak (< 50 % of the new pitch's: weak fundamental, strong 2nd
+//     harmonic); a lower octave is rejected while its odd partials are weak (< 45 % of its score) or
+//     the voice's pitch scores >= 60 % of it; a candidate an octave below a voice already found in the
+//     frame with a fundamental < 50 % of that voice's is its subharmonic (fry) and joins that voice.
+//     Octave chords (both fundamentals strong) are kept as two voices.
 //   * getConfidence(): per voice, the amplitude-weighted frequency consistency of its partials (0..1).
 //
 // Real-time safe: all buffers are allocated in prepare(); process() does no allocation,
@@ -246,6 +249,7 @@ private:
         int hitStart = 0, hitCount = 0;
         int voice = -1;
         float conf = 0.0f;
+        float a1 = 0.0f;        // amplitude of the 1st partial (octave guard)
         bool subharm = false;   // octave guard: this voice carries a suppressed subharmonic (fry)
     };
 
@@ -718,6 +722,7 @@ private:
                 float cf = was > 0.0f ? wcs / was : 0.0f;
                 if (best.n < 3) cf *= 0.5f + 0.25f * (float) best.n;
                 D.conf = cf < 0.0f ? 0.0f : (cf > 1.0f ? 1.0f : cf);
+                D.a1 = firstPartialAmp (best);
             }
             // mark every partial of this f0 up to fTop as used
             const int Kall = (int) (fTop_ / f0);
@@ -740,6 +745,12 @@ private:
         return nDet;
     }
 
+    float firstPartialAmp (const Cand& c) const noexcept
+    {
+        for (int h = 0; h < c.n; ++h) if (c.k[h] == 1) return peaks_[(size_t) elig_[(size_t) c.idx[h]]].amp;
+        return 0.0f;
+    }
+
     // Octave guard (see the header): may replace `best` by the continuation of an established voice
     // whose pitch is an octave (or two) away from it.
     // Returns true when `best` is a subharmonic of a voice already detected in this frame (fry /
@@ -755,11 +766,26 @@ private:
             if (k == 0.0f || std::fabs (q - k) > 0.05f) continue;
             if (k < 0.0f)
                 for (int d = 0; d < nDet; ++d)
-                    if (std::fabs (std::log2 (det_[(size_t) d].f0 / V.f0)) < 0.03f) { det_[(size_t) d].subharm = true; return true; }
+                {
+                    // a candidate an octave below a voice found in this frame, whose fundamental is much
+                    // weaker than that voice's (< 50 %): its subharmonic (fry / alternating periods), not
+                    // a note of its own (a real lower-octave chord note has a strong fundamental)
+                    const Detection& U = det_[(size_t) d];
+                    if (std::fabs (std::log2 (U.f0 / V.f0)) < 0.03f && firstPartialAmp (best) < 0.5f * U.a1)
+                    { det_[(size_t) d].subharm = true; return true; }
+                }
             Cand c;
             evalCandidate (V.f0, c, true);
             const float old = c.score > 0.0f ? c.score * 1.15f : 0.0f;
             bool keepOld = old >= 0.6f * best.score;
+            if (k > 0.0f && keepOld)
+            {
+                // the voice's own fundamental is still strong (>= 50 % of the new pitch's): a real note an
+                // octave above it (octave chord), not a weak-fundamental octave error
+                const int e = findNearest (V.f0, tolTight (V.f0));
+                const float aOld = e >= 0 ? peaks_[(size_t) elig_[(size_t) e]].amp : 0.0f;
+                if (aOld >= 0.5f * firstPartialAmp (best)) keepOld = false;
+            }
             if (k > 0.0f && ! keepOld) continue;   // higher octave clearly better: a real leap up
             if (k < 0.0f && ! keepOld)
             {
