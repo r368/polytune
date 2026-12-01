@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 #include "NoteEditor.h"
 #include "live/LiveEditor.h"
+#include "live/CharacterPanel.h"   // ==== CHARACTER (F4) ====
 
 class PolyTuneLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -53,7 +54,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    // Pages: 0 = AUTO-TUNE, 1 = NOTE EDITOR, 2 = HARMONY. The AUTO-TUNE page's third row shows
+    // Pages: 0 = AUTO-TUNE, 1 = NOTE EDITOR, 2 = HARMONY, 3 = CHARACTER. The AUTO-TUNE page's third row shows
     // CREATE VIBRATO or ADVANCED (breath / de-ess / octave guard / low latency / scenes).
     void showPage (int page);
     void showAdvanced (bool);
@@ -64,6 +65,7 @@ public:
     juce::String keyResultText() const { return keyResult.getText(); }
     void refreshLiveUi();                       // MIDI-learn captions, input class (10 Hz timer)
     polytune::live::HarmonyPanel& harmonyPage() noexcept { return harmonyPanel; }
+    polytune::live::CharacterPanel& characterPage() noexcept { return characterPanel; }   // ==== CHARACTER (F4) ====
 
 private:
     using SliderAttachment = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -120,6 +122,11 @@ private:
     polytune::live::HarmonyPanel harmonyPanel;
     juce::TextButton harmonyTab { "HARMONY" };
     bool harmonyVisible = false, advancedVisible = false;
+    // ==== CHARACTER (F4) ====
+    polytune::live::CharacterPanel characterPanel;
+    juce::TextButton characterTab { "CHARACTER" };
+    bool characterVisible = false;
+    // ==== end of CHARACTER ====
     juce::TextButton vibPageBtn { "VIBRATO" }, advPageBtn { "ADVANCED" };
     juce::TextButton scenesBtn { "SCENES" }, detectKeyBtn { "DETECT KEY" }, heatResetBtn { "RESET" };
     juce::Label keyResult, noiseLabel;

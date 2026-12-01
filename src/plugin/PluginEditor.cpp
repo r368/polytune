@@ -245,7 +245,8 @@ void NoteStrip::mouseDown (const juce::MouseEvent& e)
 
 //==============================================================================
 PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), display (p), noteStrip (p), notesPanel (p), harmonyPanel (p)
+    : AudioProcessorEditor (&p), proc (p), display (p), noteStrip (p), notesPanel (p), harmonyPanel (p),
+      characterPanel (p)   // ==== CHARACTER (F4) ====
 {
     setLookAndFeel (&lnf);
 
@@ -341,6 +342,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     }
     noiseLabel.setJustificationType (juce::Justification::centred);
     addChildComponent (harmonyPanel);
+    addChildComponent (characterPanel);   // ==== CHARACTER (F4) ====
 
     static const SpeedPreset presets[kNumSpeedPresets] {
         { "ROBOT 0", 0.0f }, { "FAST 10", 10.0f }, { "MEDIUM 40", 40.0f }, { "NATURAL 100", 100.0f }, { "SLOW 250", 250.0f } };
@@ -374,7 +376,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     addAndMakeVisible (noteStrip);
     addChildComponent (notesPanel);
 
-    for (auto* b : { &autoTab, &notesTab, &harmonyTab })
+    for (auto* b : { &autoTab, &notesTab, &harmonyTab, &characterTab })
     {
         b->setRadioGroupId (1);
         b->setClickingTogglesState (true);
@@ -388,6 +390,7 @@ PolyTuneEditor::PolyTuneEditor (PolyTuneProcessor& p)
     autoTab.onClick = [this] { showNotes (false); };
     notesTab.onClick = [this] { showNotes (true); };
     harmonyTab.onClick = [this] { showPage (2); };
+    characterTab.onClick = [this] { showPage (3); };   // ==== CHARACTER (F4) ====
 
     setResizable (true, true);
     setResizeLimits (1080, 680, 2400, 1600);
@@ -459,7 +462,7 @@ void PolyTuneEditor::paint (juce::Graphics& g)
                                              colours::accent2, (float) header.getX() + 150.0f, 0.0f, false));
     g.drawText ("POLYTUNE", header.removeFromLeft (160), juce::Justification::centredLeft);
 
-    if (! notesVisible && ! harmonyVisible)
+    if (! notesVisible && ! harmonyVisible && ! characterVisible)
     {
         const char* titles[3] { "CORRECTION", "TONE  /  TRACKING  /  OUTPUT",
                                 advancedVisible ? "ADVANCED  /  LIVE" : "CREATE VIBRATO" };
@@ -487,9 +490,11 @@ void PolyTuneEditor::showPage (int page)
 {
     notesVisible = page == 1;
     harmonyVisible = page == 2;
+    characterVisible = page == 3;   // ==== CHARACTER (F4) ====
     autoTab.setToggleState (page == 0, juce::dontSendNotification);
     notesTab.setToggleState (page == 1, juce::dontSendNotification);
     harmonyTab.setToggleState (page == 2, juce::dontSendNotification);
+    characterTab.setToggleState (page == 3, juce::dontSendNotification);
     resized();
     repaint();
 }
@@ -563,19 +568,20 @@ void PolyTuneEditor::resized()
     header.removeFromLeft (160);
     auto place = [&header] (juce::Component& c, int w) { c.setBounds (header.removeFromLeft (w).reduced (3, 12)); };
     {
-        auto tabs = header.removeFromRight (336);
-        harmonyTab.setBounds (tabs.removeFromRight (100).reduced (3, 11));
-        notesTab.setBounds (tabs.removeFromRight (120).reduced (3, 11));
-        autoTab.setBounds (tabs.removeFromRight (116).reduced (3, 11));
+        auto tabs = header.removeFromRight (404);   // ==== CHARACTER (F4): four tabs ====
+        characterTab.setBounds (tabs.removeFromRight (104).reduced (3, 11));
+        harmonyTab.setBounds (tabs.removeFromRight (92).reduced (3, 11));
+        notesTab.setBounds (tabs.removeFromRight (108).reduced (3, 11));
+        autoTab.setBounds (tabs.removeFromRight (100).reduced (3, 11));
     }
     const float hw = (float) header.getWidth() / 640.0f; // share what's left between the boxes
-    place (modeBox, (int) (140 * hw));
-    place (keyBox, (int) (70 * hw));
-    place (scaleBox, (int) (150 * hw));
-    place (qualityBox, (int) (130 * hw));
-    place (inputTypeBox, (int) (150 * hw));
+    place (modeBox, (int) (132 * hw));
+    place (keyBox, juce::jmax (62, (int) (70 * hw)));   // ==== CHARACTER (F4): room for the 4th tab; the key stays readable ====
+    place (scaleBox, (int) (146 * hw));
+    place (qualityBox, (int) (124 * hw));
+    place (inputTypeBox, (int) (146 * hw));
 
-    const bool a = ! notesVisible && ! harmonyVisible;
+    const bool a = ! notesVisible && ! harmonyVisible && ! characterVisible;
     for (juce::Component* c : { (juce::Component*) &display, (juce::Component*) &noteStrip, (juce::Component*) &formantBtn,
                                 (juce::Component*) &midiBtn, (juce::Component*) &anyOctaveBtn, (juce::Component*) &clipGuardBtn, (juce::Component*) &learnBtn,
                                 (juce::Component*) &vibShapeBox, (juce::Component*) &vibShapeLabel })
@@ -601,12 +607,14 @@ void PolyTuneEditor::resized()
         c->setVisible (a);
     notesPanel.setVisible (notesVisible);
     harmonyPanel.setVisible (harmonyVisible);
+    characterPanel.setVisible (characterVisible);   // ==== CHARACTER (F4) ====
     if (! a)
     {
         for (auto& r : rowArea) r = {};
         auto rest = area;
         rest.removeFromBottom (18);
-        (notesVisible ? (juce::Component&) notesPanel : (juce::Component&) harmonyPanel).setBounds (rest);
+        (notesVisible ? (juce::Component&) notesPanel
+                      : characterVisible ? (juce::Component&) characterPanel : (juce::Component&) harmonyPanel).setBounds (rest);
         return;
     }
 
