@@ -35,6 +35,11 @@
 //    timing offset (up to 20 ms) with drift (+-5 ms) and formant offset (0.5..0.8 st, random sign,
 //    plus a +-0.2 st drift).
 //  Per voice: level (dB) and pan (-1..1, constant power). All randomness is deterministic per voice.
+//  CHARACTER (F4) "Stack" set: formantShiftSemis (Stack Gender) is added to every voice's formant offset
+//    (voiced grains), and grit (Stack Grit, 0..1) multiplies each voice by 1 + 0.8 grit e cos (2 pi f/2 t),
+//    f = that voice's own output pitch (P / r of the grain being played), e = a 6 ms envelope that is 1 on
+//    voiced grains, so every harmony / double gets subharmonics at its own f0 / 2 (the plugin does the rest
+//    of the stack's character on the bus with VoiceCharacter). Both are skipped entirely at 0.
 //
 //  Latency: the bus is aligned with the lead: setLeadLatency (L) sets the internal PSOLA latency to
 //  min (L, 22 ms) and pre-delays the input by the rest, so latencySamples() == L.
@@ -70,6 +75,9 @@ struct HarmonyParams
     float minFreqHz = 60.0f, maxFreqHz = 1200.0f;
     float sensitivity = 0.5f;
     int   soloVoice = -1;                            // tests / diagnostics: only this voice sounds (-1 = all)
+    // CHARACTER (F4) "Stack" set (0 = off, the output is then exactly as without them)
+    float formantShiftSemis = 0.0f;                  // Stack Gender: formant shift of every voice (-12..+12 st)
+    float grit = 0.0f;                               // Stack Grit 0..1: f0/2 roughness per voice
 
     bool anyVoice() const noexcept
     {
@@ -182,6 +190,8 @@ public:
             v.wsum.assign ((size_t) olaSize, 0.0f);
         }
         designFilter();
+        gritA = 1.0f - (float) std::exp (-1.0 / (0.020 * fs));   // CHARACTER Stack Grit smoothing / voicing envelope
+        gEnvA = 1.0f - (float) std::exp (-1.0 / (0.006 * fs));
         prepared = true;
         leadLatency = -1;
         setLeadLatency (studioLatency);
@@ -198,6 +208,7 @@ public:
         frameCount = 0; lastTc = -1.0e18;
         voiced = false; unvoicedRun = 0; period = 0.0; det = 0.0f; centre = 0.0f;
         haveLead = false; leadNote = 0;
+        gritSm = 0.0f;   // CHARACTER Stack Grit
         for (int i = 0; i < kVoices; ++i)
         {
             Voice& v = voices[(size_t) i];
@@ -209,6 +220,7 @@ public:
             v.pitchWalk.reset (rnd (v.rng)); v.timeWalk.reset (rnd (v.rng)); v.fmtWalk.reset (rnd (v.rng));
             v.delayNow = 0.0;
             v.gainL = v.gainR = 0.0f;
+            v.gF0 = 0.0f; v.gVoiced = false; v.gEnv = 0.0f; v.gPh = 0.0;   // CHARACTER: Stack Grit
             guiPitch[(size_t) i].store (std::numeric_limits<float>::quiet_NaN(), std::memory_order_relaxed);
         }
     }
@@ -238,6 +250,9 @@ public:
     {
         if (! prepared || outL == nullptr || outR == nullptr) return;
         cacheParams (p);
+        // CHARACTER (F4) Stack Grit: smoothed depth, skipped entirely while 0
+        const float gritTgt = kGritDepth * clampf (finiteOr (p.grit, 0.0f), 0.0f, 1.0f);
+        const bool gritOn = gritTgt > 0.0f || gritSm > 0.0f;
         const int64_t inMask = inSize - 1, decMask = decSize - 1, olaMask = olaSize - 1;
         const int preMask = preSize - 1;
         for (int i = 0; i < numSamples; ++i)
@@ -266,14 +281,17 @@ public:
                 while (n >= V.nextCreate) createGrain (V, v);
                 const size_t oi = (size_t) (n & olaMask);
                 const float w = V.wsum[oi];
-                const float o = V.ola[oi] / (w > 0.5f ? w : 0.5f);
+                float o = V.ola[oi] / (w > 0.5f ? w : 0.5f);
                 V.ola[oi] = 0.0f; V.wsum[oi] = 0.0f;
+                if (gritOn) o *= gritMod (V);
                 l += o * V.gainL; r += o * V.gainR;
                 if (V.stopAt >= 0 && n >= V.stopAt) V.running = false;
             }
             outL[i] = l; outR[i] = r;
+            if (gritOn) gritSm += (gritTgt - gritSm) * gritA;
             ++n;
         }
+        if (gritTgt == 0.0f && gritSm < 1.0e-5f) gritSm = 0.0f;
     }
 
     // GUI: current output pitch (MIDI) of a voice, NaN when silent.
@@ -282,6 +300,14 @@ public:
         return v >= 0 && v < kVoices ? guiPitch[(size_t) v].load (std::memory_order_relaxed) : std::numeric_limits<float>::quiet_NaN();
     }
     int  decimation() const noexcept { return D; }
+    // CHARACTER (F4): the newest analysis frame found the lead voiced, and how many samples after the end of
+    // the block the bus plays the audio that frame describes (for the stack's breath gating).
+    bool leadVoiced() const noexcept { return voiced && period > 1.0; }
+    int  voicingDelay() const noexcept
+    {
+        const int d = latency - (int) std::lround (0.5 * ((double) W * D + period));
+        return d > 0 ? d : 0;
+    }
 
 private:
     static int nextPow2 (int v) { int p = 1; while (p < v) p <<= 1; return p; }
@@ -332,7 +358,18 @@ private:
         uint32_t rng = 1u;
         float u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.5f;   // fixed per-voice random numbers
         Walk pitchWalk, timeWalk, fmtWalk;
+        float gF0 = 0.0f, gEnv = 0.0f;   // CHARACTER Stack Grit: output f0 of the grain played (cycles / sample), envelope
+        bool gVoiced = false;
+        double gPh = 0.0;                // phase of f0 / 2 (cycles)
     };
+
+    static constexpr float kGritDepth = 0.8f;   // AM depth at Stack Grit 1 (same as VoiceCharacter's kGritDepth)
+    float gritMod (Voice& V) noexcept
+    {
+        V.gEnv += ((V.gVoiced ? 1.0f : 0.0f) - V.gEnv) * gEnvA;
+        V.gPh += 0.5 * (double) V.gF0; V.gPh -= std::floor (V.gPh);
+        return 1.0f + gritSm * V.gEnv * (float) std::cos (6.283185307179586 * V.gPh);
+    }
 
     static constexpr int kFrameRing = 256;
 
@@ -480,6 +517,7 @@ private:
             }
 
         const float hum = clampf (finiteOr (p.humanize, 0.0f), 0.0f, 1.0f);
+        const float stackFmt = clampf (finiteOr (p.formantShiftSemis, 0.0f), -12.0f, 12.0f);   // CHARACTER: Stack Gender
         const float tight = clampf (finiteOr (p.doubleTightness, 0.7f), 0.0f, 1.0f);
         const int nd = p.doubles < 0 ? 0 : (p.doubles > kMaxDoubles ? kMaxDoubles : p.doubles);
         const float att = 1.0f - std::exp (-hopSec / 0.010f), rel = 1.0f - std::exp (-hopSec / 0.030f);
@@ -543,7 +581,7 @@ private:
             if (! want && V.env < 1.0e-4f) V.env = 0.0f;
             f.shift[(size_t) v] = shift;
             f.gain[(size_t) v] = V.env * level;
-            f.fmt[(size_t) v] = fmt;
+            f.fmt[(size_t) v] = stackFmt != 0.0f ? fmt + stackFmt : fmt;   // CHARACTER: Stack Gender
 
             if (want && ! V.running) startVoice (V);
             if (V.running && ! want && V.env == 0.0f && V.stopAt < 0)
@@ -685,6 +723,8 @@ private:
         V.aPrev = a;
         V.prevHR = hR;
         V.prevActive = active;
+        V.gF0 = active ? (float) (r / P) : 0.0f;          // CHARACTER Stack Grit: the pitch this grain plays
+        V.gVoiced = active && grainGain > 0.0f;
         V.sPrev = s;
         V.sNext = s + ds;
         V.nextCreate = (int64_t) std::floor (V.sPrev);
@@ -710,6 +750,7 @@ private:
     double period = 0.0;
     float det = 0.0f, centre = 0.0f;
     std::array<std::atomic<float>, kVoices> guiPitch {};
+    float gritSm = 0.0f, gritA = 0.001f, gEnvA = 0.003f;   // CHARACTER Stack Grit
 };
 
 } // namespace polytune

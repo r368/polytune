@@ -66,3 +66,7 @@ add_test(NAME keydetect COMMAND test_keydetect)
 add_executable(test_multi multi/test_multi.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/notes/NoteSession.cpp)
 target_link_libraries(test_multi PRIVATE Threads::Threads)
 add_test(NAME multi COMMAND test_multi)
+
+# CHARACTER (F4): voice character (gender / brightness / breath / grit / nasal / width, presets, bit-exact Off)
+add_executable(test_character live/test_character.cpp)
+add_test(NAME character COMMAND test_character)
