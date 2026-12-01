@@ -9,7 +9,7 @@ A free, real-time auto-tune plugin (VST3 for Windows and macOS, AU and Standalon
 
 ## Note Editor (Melodyne-style manual override)
 
-Click **NOTE EDITOR** at the top right.
+Click the **NOTE EDITOR** tab at the top right.
 
 1. Get the notes in. There are three ways, and you can mix them:
    - **AUTO** (AUTO CAPTURE, on by default): just play your track in the DAW. Every section that has no notes yet is captured by itself. Sections you've already captured, imported or edited are never overwritten when you play them again, so your edits are safe.
