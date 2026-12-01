@@ -56,6 +56,40 @@ Edits are saved with your DAW project. Corrections are applied live during playb
 
 Zoom and scroll: use the mouse wheel to scroll pitch, Shift+wheel to scroll time, Ctrl/Cmd+wheel to zoom time and Alt+wheel to zoom pitch. **FIT** shows everything, and **FOLLOW** keeps the playhead in view.
 
+## Working across tracks: MIDI guide, chord track, LINK, match to lead, batch
+
+These live in the Note Editor: the **CHORDS** lane above the notes, and the **MIDI GUIDE**, **CHORD TRACK**, **LINK**, **MATCH TO LEAD** and **BATCH** sections of the inspector on the right (scroll down).
+
+**MIDI guide (a melody as the target notes).** Drop a `.mid` file on the Note Editor, or press **IMPORT MIDI...** (the IMPORT AUDIO button takes `.mid` files too). The guide's notes are drawn as yellow outlines, and with **SNAP ON LOAD** (on by default) every detected note's pitch centre moves onto the guide note sounding at its time (the one that overlaps the note's steady part the most). Vibrato and drift are kept. If notes are selected, only those snap; otherwise all of them do. **SNAP TO GUIDE** does it again, for example after you change the selection.
+- **PLACE**: the file's start goes at the DAW cursor (put it at the clip start first) or at 0:00.
+- **Tempo**: the file's beats are converted with the DAW's tempo, so a clip exported from Ableton lines up even if the file says another tempo. When the DAW reports no tempo, the file's own tempo is used (120 BPM if it has none). Tempo changes in the song are not followed: the current DAW tempo is used for the whole file.
+- **ANY OCTAVE** (on): the guide's note name in the octave nearest to what was sung, so a guide written an octave up still works. Off: exactly the guide's notes.
+- Drum notes (MIDI channel 10) are ignored. The guide is saved with the project. Each snap is one undo step.
+
+**Chord track.** The **CHORDS** lane above the notes shows chords on the song timeline.
+- **Click** the lane to pick a chord: the key's own chords are at the top, every root and chord type is below. A new chord starts on the beat you clicked and lasts one bar (or until the next chord). Click a chord to change it. **Drag its right edge** to change its length (snaps to beats, Alt = free). The menu also has *Extend to the next chord* and *Delete*.
+- **CHORD REC**: while it is on, chords you play on MIDI (2 or more notes) while the DAW plays are written into the lane, with the times of the MIDI notes. A quick release between two chords (up to 0.15 s) is bridged. Route MIDI to PolyTune as for MIDI targets (see *MIDI targets in your DAW*).
+- **FROM GUIDE**: makes chords from a MIDI guide that has chords in it (2 or more notes at once).
+- **SNAP: CHORD TONES**: SNAP TO SCALE then puts each note that sits under a chord on that chord's nearest chord tone. Notes with no chord under them go to the scale as before.
+- **CHORD TARGETS** (a plug-in parameter): the live auto-tune follows the chord lane. While the DAW plays, notes under a chord are tuned to its chord tones, anywhere else to the key and scale. In-plugin playback and exports follow it too. MIDI notes you hold with MIDI TARGETS on still win.
+- The chord track is saved with the project. Chord edits are not part of the Note Editor's undo.
+
+**LINK (PolyTune on other tracks).** Every PolyTune in the same Ableton set finds the others. Set the same **GROUP** (A to H) on the instances that belong together, for example a lead and its backing vocals.
+- A group shares **Key**, **Scale** (custom notes included) and the **chord track**. Change any of them on one track and the others follow. **LINK SPEED** also shares Retune Speed, Humanize, Flex-Tune and Note Transition between the instances that have it switched on.
+- An instance that joins a group takes the group's settings.
+- **TRACK NAME**: PolyTune takes the track's name from the DAW if the DAW passes it on (Ableton Live does for VST3), otherwise type one.
+- **Multi-track view**: the notes of the other tracks in the group are drawn as faded, coloured blobs behind this track's notes, with their name and their pitch line, so you can line a backing vocal up against the lead. They are read-only. **SHOW TRACKS...** picks which ones are drawn. They update a few times a second while the other track is edited.
+
+**MATCH TO LEAD (backing vocals).** On a backing vocal's PolyTune, choose the **LEAD** (another PolyTune in the group), select the backing notes (or none = all) and press **MATCH TO LEAD**. Each note is matched with the lead note it overlaps most; notes without one are left alone.
+- **PITCH**: the note's centre goes to the lead note as it sounds (its edits, or its auto-tune) plus the **INTERVAL**: *Unison*, *Keep interval* (the interval the two were sung at, counted in scale steps, so a third stays a diatonic third of the corrected lead), or a fixed diatonic interval (3rd, 4th, 5th, 6th or octave, above or below), for example *3rd below* is a major or minor third, as the key needs.
+- **DRIFT** and **VIBRATO**: with both on, the backing note copies the lead's whole pitch line (drift and vibrato) over the steady part of both notes. DRIFT alone copies the lead's slow drift and keeps the backing's own vibrato. VIBRATO alone sets the backing's vibrato to the lead's depth and rate.
+- **TIMING** is greyed out: moving notes in time needs the timing-edit tools, which are not in this build yet.
+- It is one undo step.
+
+**BATCH.** Pick a **KEY** and scale, **SNAP TO SCALE** (or a **CENTER** amount) and a **DRIFT** amount.
+- **BATCH APPLY (THIS + LINKED)** sets that key and scale and corrects every note on this track and on every track in its LINK group at once. Only this track's part can be undone from this track's editor.
+- **BATCH FILES...**: choose any number of audio files, then an output folder. Each file is analysed like IMPORT AUDIO, corrected with the preset, rendered with PolyTune's current settings and saved as *<name> (PolyTune).wav* (24-bit, mono, at the file's sample rate). It runs in the background with a progress bar. **CANCEL** stops it (finished files stay, no half-written files are left).
+
 ## Controls
 
 | Control | What it does |
@@ -80,6 +114,7 @@ Zoom and scroll: use the mouse wheel to scroll pitch, Shift+wheel to scroll time
 | Mix / Output | Dry/wet blend and output level. |
 | Clip Guard | A peak limiter at −0.3 dBFS on the output, so nothing leaves the plugin clipped. It does nothing below that level. |
 | Stabilizer | 0 to 100 ms. A new target note must be held this long before the correction moves to it, so a wobbly voice sitting between two notes doesn't flip back and forth. 0 = off. |
+| Chord Targets | The live auto-tune follows the chord track: notes under a chord go to its chord tones (see *Working across tracks*). |
 | Detect Key / heatmap | The pink bars under the note strip show how long you've sung each note since **RESET**. **DETECT KEY** sets Key and Scale (major or minor) from that. |
 
 The third row of the AUTO-TUNE tab switches between **VIBRATO** (Create Vibrato) and **ADVANCED**:
@@ -137,7 +172,7 @@ cmake --build build --config Release
 
 The plugins end up in `build/PolyTune_artefacts/Release/`. To install them, copy `PolyTune.vst3` to `C:\Program Files\Common Files\VST3` on Windows or to `~/Library/Audio/Plug-Ins/VST3` on macOS, and copy `PolyTune.component` to `~/Library/Audio/Plug-Ins/Components`.
 
-The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON`.
+The tests run with `cmake -S tests -B build-tests && cmake --build build-tests && ctest --test-dir build-tests`. An end-to-end plugin test builds with `-DPOLYTUNE_HOST_TEST=ON` (`PolyTuneHostTest`, `PolyTuneLiveHostTest`, and `PolyTuneMultiHostTest` for the MIDI guide, chord track, LINK, match-to-lead and batch features, which runs several plug-in instances in one process).
 
 GitHub Actions (`.github/workflows/build.yml`) builds Windows and macOS on every push. You can download the results from the run's Artifacts.
 
