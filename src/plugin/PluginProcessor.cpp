@@ -210,9 +210,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout PolyTuneProcessor::createLay
     // ---- Phase 3 multi-track: CHORD TARGETS (the live auto-tune follows the chord track) ----
     p.push_back (std::make_unique<AudioParameterBool> (pid ("chordTargets"), "Chord Targets", false));
     // ==== Timeline features: A5 TRACKING (appended, so existing automation indices stay) ====
-    p.push_back (std::make_unique<AudioParameterChoice> (pid ("tracking"), "Tracking",
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("tracking"), "Tracking Mode",
                     StringArray { "Off", "Tuned (Low Latency)", "Dry" }, 0));
-    p.push_back (std::make_unique<AudioParameterChoice> (pid ("trackWhen"), "Tracking When",
+    p.push_back (std::make_unique<AudioParameterChoice> (pid ("trackWhen"), "Tracking Mode When",
                     StringArray { "Always", "While DAW Records" }, 0));
     // ==== end of timeline features ====
 

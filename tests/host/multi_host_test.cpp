@@ -680,7 +680,7 @@ int main()
             std::printf ("  rendered vibrato swing of the matched note: %.1f cents peak-to-peak\n", (hi - lo) * 100.0f);
             check (hi - lo > 0.35f, "the render carries the lead's vibrato (> 35 cents peak-to-peak)");
         }
-        check (! mu.mTiming->isEnabled(), "TIMING is disabled until the timing-edit feature (D1) is merged");
+        check (mu.mTiming->isEnabled(), "TIMING (match to lead) is enabled now that timing edits (D1) exist");
         snapshot (*edb, out.getChildFile ("multi_match.png"));
         // the inspector's new sections
         if (auto* vp = findChild<juce::Viewport> (*npb, [] (juce::Viewport&) { return true; }))

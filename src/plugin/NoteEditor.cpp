@@ -59,6 +59,7 @@ juce::String PianoRoll::toolName (Tool t)
         case Tool::Transition: return "Pitch Transition";
         case Tool::Draw:       return "Draw Pitch";
         case Tool::Tilt:       return "Tilt";
+        case Tool::Time:       return "Time";   // timeline features (D1)
     }
     return {};
 }
@@ -75,7 +76,7 @@ float PianoRoll::displayPitch (const Note& n) const
 
 juce::Rectangle<float> PianoRoll::noteBounds (const Note& n) const
 {
-    const float x0 = xForTime (n.start), x1 = xForTime (n.end);
+    const float x0 = xForTime (n.outStart()), x1 = xForTime (n.outEnd());   // timeline features: where it is heard
     const float half = juce::jmax (4.0f, pxPerSemi * 0.6f);
     return { x0, yForMidi (displayPitch (n)) - half, juce::jmax (3.0f, x1 - x0), half * 2.0f };
 }
@@ -98,7 +99,7 @@ uint32_t PianoRoll::noteAt (juce::Point<float> pt) const
 uint32_t PianoRoll::noteAtTime (juce::Point<float> pt) const
 {
     // Caller holds the session lock. DRAW: any note sounding at x, the one nearest in pitch (within 6 st).
-    const double t = timeForX (pt.x);
+    const double t = proc.noteHooks.session().toSrc (timeForX (pt.x));   // timeline features: source time
     const float m = midiForY (pt.y);
     uint32_t best = 0; float bestD = 6.0f;
     for (const auto& n : proc.noteHooks.session().notes())
@@ -174,12 +175,16 @@ std::vector<uint32_t> PianoRoll::selectedOrAll() const
     return ids;
 }
 
-bool PianoRoll::selectionRange (double& t0, double& t1) const
+bool PianoRoll::selectionRange (double& t0, double& t1, bool heard) const
 {
     std::lock_guard<std::mutex> lock (proc.sessionMutex);
     t0 = 1.0e12; t1 = -1.0e12;
     for (auto& n : proc.noteHooks.session().notes())
-        if (selection.empty() || selection.count (n.id)) { t0 = std::min (t0, n.start); t1 = std::max (t1, n.end); }
+        if (selection.empty() || selection.count (n.id))
+        {
+            t0 = std::min (t0, heard ? std::min (n.start, n.outStart()) : n.start);
+            t1 = std::max (t1, heard ? std::max (n.end, n.outEnd()) : n.end);
+        }
     return t1 > t0;
 }
 
@@ -236,6 +241,19 @@ bool PianoRoll::undo()
         for (auto it = selection.begin(); it != selection.end();)
             it = s.findNote (*it) ? std::next (it) : selection.erase (it);
     }
+    // ---- timeline features: with no note edit left, undo the last material move (clip follow, take choice) ----
+    if (! ok && proc.undoMaterial())
+    {
+        {
+            std::lock_guard<std::mutex> lock (proc.sessionMutex);
+            auto& s = proc.noteHooks.session();
+            for (auto it = selection.begin(); it != selection.end();)
+                it = s.findNote (*it) ? std::next (it) : selection.erase (it);
+        }
+        noteChanged();
+        return true;   // the processor's status line names the step
+    }
+    // ---- end timeline features ----
     if (onInfo) onInfo (ok ? "Undo" : "Nothing to undo");
     noteChanged();
     return ok;
@@ -253,13 +271,26 @@ bool PianoRoll::redo()
         for (auto it = selection.begin(); it != selection.end();)
             it = s.findNote (*it) ? std::next (it) : selection.erase (it);
     }
+    // ---- timeline features: with no note edit left, redo the last material move (clip follow, take choice) ----
+    if (! ok && proc.redoMaterial())
+    {
+        {
+            std::lock_guard<std::mutex> lock (proc.sessionMutex);
+            auto& s = proc.noteHooks.session();
+            for (auto it = selection.begin(); it != selection.end();)
+                it = s.findNote (*it) ? std::next (it) : selection.erase (it);
+        }
+        noteChanged();
+        return true;   // the processor's status line names the step
+    }
+    // ---- end timeline features ----
     if (onInfo) onInfo (ok ? "Redo" : "Nothing to redo");
     noteChanged();
     return ok;
 }
 
-bool PianoRoll::canUndo() { std::lock_guard<std::mutex> lock (proc.sessionMutex); return history.canUndo (proc.noteHooks.session()); }
-bool PianoRoll::canRedo() { std::lock_guard<std::mutex> lock (proc.sessionMutex); return history.canRedo (proc.noteHooks.session()); }
+bool PianoRoll::canUndo() { { std::lock_guard<std::mutex> lock (proc.sessionMutex); if (history.canUndo (proc.noteHooks.session())) return true; } return proc.canUndoMaterial(); }   // + timeline: material
+bool PianoRoll::canRedo() { { std::lock_guard<std::mutex> lock (proc.sessionMutex); if (history.canRedo (proc.noteHooks.session())) return true; } return proc.canRedoMaterial(); }
 
 // ---- note edits ----------------------------------------------------------------------------
 void PianoRoll::transposeSelection (float semis)
@@ -531,7 +562,7 @@ void PianoRoll::zoomToFit()
     double t0 = 1e9, t1 = -1e9; float lo = 200, hi = -200;
     for (auto& n : notes)
     {
-        t0 = std::min (t0, n.start); t1 = std::max (t1, n.end);
+        t0 = std::min (t0, std::min (n.start, n.outStart())); t1 = std::max (t1, std::max (n.end, n.outEnd()));   // + timeline: heard times
         lo = std::min (lo, std::min (n.originalCentre, displayPitch (n)));
         hi = std::max (hi, std::max (n.originalCentre, displayPitch (n)));
     }
@@ -604,6 +635,33 @@ void PianoRoll::timerCallback()
 //==============================================================================
 void PianoRoll::paintNote (juce::Graphics& g, const Note& n, bool soloVoice, float waveNorm)
 {
+    // ---- timeline features (D1): a note with a timing edit is drawn where it is heard (its drawing
+    // in source time mapped linearly onto [outStart, outEnd]), with a dashed outline where it was sung ----
+    if (n.isTimed() && n.end > n.start)
+    {
+        const float sx0 = xForTime (n.start), sx1 = xForTime (n.end), ox0 = xForTime (n.outStart()), ox1 = xForTime (n.outEnd());
+        const float half = juce::jmax (4.0f, pxPerSemi * 0.6f), ycT = yForMidi (displayPitch (n));
+        juce::Path ghost;
+        ghost.addRoundedRectangle (sx0, ycT - half, juce::jmax (3.0f, sx1 - sx0), half * 2.0f, 4.0f);
+        juce::Path dashed;
+        const float dash[] = { 3.0f, 3.0f };
+        juce::PathStrokeType (1.0f).createDashedStroke (dashed, ghost, dash, 2);
+        g.setColour (colours::text.withAlpha (0.3f));
+        g.fillPath (dashed);
+        {
+            juce::Graphics::ScopedSaveState save (g);
+            g.addTransform (juce::AffineTransform::translation (-sx0, 0.0f)
+                                .scaled ((ox1 - ox0) / juce::jmax (1.0e-3f, sx1 - sx0), 1.0f)
+                                .translated (ox0, 0.0f));
+            Note plain = n;
+            plain.timeIn = plain.timeOut = 0.0;
+            paintNote (g, plain, soloVoice, waveNorm);
+        }
+        g.setColour (juce::Colour (0xff4fd2ff));   // a cyan bar above the blob marks a timing edit
+        g.fillRect (juce::Rectangle<float> (ox0, ycT - half - 4.0f, juce::jmax (2.0f, ox1 - ox0), 2.0f));
+        return;
+    }
+    // ---- end timeline features ----
     auto& s = proc.noteHooks.session();
     const float pitch = displayPitch (n);
     const float yc = yForMidi (pitch);
@@ -798,6 +856,11 @@ void PianoRoll::paintNote (juce::Graphics& g, const Note& n, bool soloVoice, flo
 void PianoRoll::paintThroughLines (juce::Graphics& g, const polytune::notes::NoteSession& s, double t0, double t1)
 {
     const double pad = 0.25;
+    // ---- timeline features (D1): the lines are drawn where they are heard (timing edits) ----
+    const bool timed = s.hasTiming();
+    if (timed) { t0 = s.toSrc (t0); t1 = s.toSrc (t1); }
+    auto xForTime = [this, &s, timed] (double t) { return PianoRoll::xForTime (timed ? s.toOut (t) : t); };
+    // ---- end timeline features ----
     for (int v = 0; v < s.numVoices(); ++v)
     {
         s.voiceTrack (v, t0 - pad, t1 + pad, trackScratch);
@@ -971,11 +1034,13 @@ void PianoRoll::paint (juce::Graphics& g)
         }
 
         paintPeerUnderlay (g, viewStart, tEnd);   // Phase 3 (C7): linked tracks behind this one
+        // timeline features: a timed note is visible where it is heard or where it was sung
+        auto inView = [viewStart = viewStart, tEnd] (const Note& n) { return std::max (n.end, n.outEnd()) >= viewStart && std::min (n.start, n.outStart()) <= tEnd; };
         for (const auto& n : s.notes())
-            if (n.end >= viewStart && n.start <= tEnd && selection.count (n.id) == 0)
+            if (inView (n) && selection.count (n.id) == 0)
                 paintNote (g, n, solo, norm);
         for (const auto& n : s.notes())   // selected notes on top
-            if (n.end >= viewStart && n.start <= tEnd && selection.count (n.id) > 0)
+            if (inView (n) && selection.count (n.id) > 0)
                 paintNote (g, n, solo, norm);
 
         paintThroughLines (g, s, viewStart, tEnd);
@@ -1048,6 +1113,7 @@ void PianoRoll::mouseMove (const juce::MouseEvent& e)
         case Tool::Transition: setMouseCursor (h ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor); break;
         case Tool::Draw:       setMouseCursor (h ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor); break;
         case Tool::Main:       setMouseCursor (h ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor); break;
+        case Tool::Time:       setMouseCursor (h ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor); break;   // timeline features
     }
 }
 
@@ -1077,7 +1143,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
             double best = 8.0 / pxPerSec;
             const double raw = t;
             for (const auto& n : proc.noteHooks.session().notes())
-                for (double edge : { n.start, n.end })
+                for (double edge : { n.outStart(), n.outEnd() })   // timeline features: where it is heard
                     if (std::abs (edge - raw) < best) { best = std::abs (edge - raw); t = edge; }
         }
         cursorTime = t;
@@ -1106,7 +1172,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         history.begin (s);
         gesture = true;
         drawId = id;
-        drawLastT = timeForX (e.position.x);
+        drawLastT = s.toSrc (timeForX (e.position.x));   // timeline features: source time
         drawLastM = midiForY (e.position.y);
         s.drawPitch (id, drawLastT, drawLastM, drawLastT, drawLastM);
         s.publish();
@@ -1128,6 +1194,8 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
+    if (tool == Tool::Time && timeMouseDown (e, hit)) return;   // timeline features: TIME tool
+
     if (tool == Tool::Split)
     {
         if (hit)
@@ -1135,7 +1203,7 @@ void PianoRoll::mouseDown (const juce::MouseEvent& e)
             std::lock_guard<std::mutex> lock (proc.sessionMutex);
             auto& s = proc.noteHooks.session();
             history.checkpoint (s);
-            if (auto right = s.split (hit, timeForX (e.position.x))) selection = { hit, right };
+            if (auto right = s.split (hit, s.toSrc (timeForX (e.position.x)))) selection = { hit, right };   // timeline features: source time
             s.publish();
         }
         repaint();
@@ -1201,11 +1269,12 @@ void PianoRoll::mouseDrag (const juce::MouseEvent& e)
         repaint();
         return;
     }
+    if (drag == Drag::Time) { timeMouseDrag (e); return; }   // timeline features: TIME tool
     if (drag == Drag::Tool && tool == Tool::Draw)
     {
         std::lock_guard<std::mutex> lock (proc.sessionMutex);
         auto& s = proc.noteHooks.session();
-        const double t = timeForX (e.position.x);
+        const double t = s.toSrc (timeForX (e.position.x));   // timeline features: source time
         const float m = e.mods.isAltDown() ? midiForY (e.position.y) : midiForY (e.position.y);
         if (t >= drawLastT) s.drawPitch (drawId, drawLastT, drawLastM, t, m);
         else s.drawPitch (drawId, t, m, drawLastT, drawLastM);
@@ -1299,6 +1368,7 @@ void PianoRoll::mouseUp (const juce::MouseEvent&)
     if (proc.isPreviewLooping()) { proc.stopPreview(); if (onPlaybackChanged) onPlaybackChanged(); }
     if (drag == Drag::Rubber && onSelectionChanged) onSelectionChanged();
     endGesture();
+    if (drag == Drag::Time) timeMouseUp();   // timeline features
     drag = Drag::None;
     drawId = 0;
     repaint();
@@ -1333,6 +1403,7 @@ void PianoRoll::mouseDoubleClick (const juce::MouseEvent& e)
         case Tool::Transition: setTransitionSelection (0.0f, 0.0f, 0.0f); break;
         case Tool::Draw:       clearDrawnSelection(); break;
         case Tool::Tilt:       setTiltSelection (0.0f); break;
+        case Tool::Time:       resetTimingSelection(); break;   // timeline features
     }
 }
 
@@ -1381,6 +1452,7 @@ bool PianoRoll::keyPressed (const juce::KeyPress& k)
     if (c == 't' || c == 'T') { straightenSelection(); return true; }
     if (c >= '1' && c <= '9') { setTool ((Tool) (c - '1')); return true; }
     if (c == '0') { setTool (Tool::Tilt); return true; }
+    if (c == 'i' || c == 'I') { setTool (Tool::Time); return true; }   // timeline features: TIME tool
     if (k == juce::KeyPress::spaceKey) { togglePlayback(); return true; }
     if (k == juce::KeyPress::escapeKey) { selection.clear(); offPitch.clear(); colourByPitch = false; noteChanged(); return true; }
     return false;
@@ -1457,7 +1529,10 @@ ToolButton::ToolButton (PianoRoll::Tool t, const juce::String& label) : juce::Bu
 {
     setClickingTogglesState (true);
     setRadioGroupId (77);
-    setTooltip (PianoRoll::toolName (t) + " tool (" + juce::String (t == PianoRoll::Tool::Tilt ? 0 : (int) t + 1) + ")");
+    const juce::String key = t == PianoRoll::Tool::Time ? juce::String ("I") : juce::String (t == PianoRoll::Tool::Tilt ? 0 : (int) t + 1);
+    setTooltip (PianoRoll::toolName (t) + " tool (" + key + ")"
+                + (t == PianoRoll::Tool::Time ? juce::String (": drag a note to move it in time, drag its start or end to stretch it. "
+                                                              "It plays time-stretched from the captured audio. Double-click resets it.") : juce::String()));
 }
 
 void ToolButton::paintButton (juce::Graphics& g, bool over, bool down)
@@ -1509,6 +1584,11 @@ void ToolButton::paintButton (juce::Graphics& g, bool over, bool down)
             g.strokePath (p, juce::PathStrokeType (3.0f)); g.fillEllipse (x0, y0 + h - 4.0f, 4.0f, 4.0f); break;
         case PianoRoll::Tool::Tilt:        // a slanted bar on a pivot
             g.drawLine (x0, y0 + h * 0.8f, x0 + w, y0 + h * 0.2f, 2.2f); g.fillEllipse (x0 + w * 0.5f - 3.0f, cy - 3.0f, 6.0f, 6.0f); break;
+        case PianoRoll::Tool::Time:        // timeline features: a blob with arrows to both sides
+            g.drawRoundedRectangle (x0 + w * 0.28f, cy - h * 0.25f, w * 0.44f, h * 0.5f, 3.0f, 1.2f);
+            p.addTriangle (x0, cy, x0 + 5.0f, cy - 4.0f, x0 + 5.0f, cy + 4.0f);
+            p.addTriangle (x0 + w, cy, x0 + w - 5.0f, cy - 4.0f, x0 + w - 5.0f, cy + 4.0f);
+            g.fillPath (p); break;
     }
     g.setColour (on ? colours::accent : colours::dim);
     g.setFont (juce::FontOptions (9.0f, juce::Font::bold));
@@ -1676,14 +1756,21 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
     playBtn.setTooltip ("Play from PolyTune's own playhead (click the time ruler to place it). Space bar works too.");
     playBtn.onClick = [this] { roll.togglePlayback(); };
     roll.onPlaybackChanged = [this] { updatePlayButton(); };
-    playTimer.fn = [this] { updatePlayButton(); pollStatus(); pollMulti(); };
+    playTimer.fn = [this] { updatePlayButton(); pollStatus(); pollMulti(); pollTimeline(); };   // pollTimeline: timeline features
     playTimer.startTimerHz (10);
 
     captureBtn.setColour (juce::TextButton::buttonOnColourId, colours::accent2.withAlpha (0.45f));
     captureBtn.setColour (juce::TextButton::textColourOnId, colours::text);
     captureBtn.setToggleState (proc.noteHooks.captureArmed.load(), juce::dontSendNotification);
     captureBtn.setTooltip ("Re-capture: while on, everything the DAW plays is recorded again and REPLACES the notes there (edits are carried over where the notes match).");
-    captureBtn.onClick = [this] { proc.noteHooks.captureArmed.store (captureBtn.getToggleState()); updateCaptureButton(); };
+    captureBtn.onClick = [this]
+    {
+        // timeline features (D9): in NEW TAKES mode CAPTURE records a new take instead of replacing the notes
+        const bool on = captureBtn.getToggleState(), takes = proc.newTakeMode.load();
+        proc.takeArmed.store (on && takes);
+        proc.noteHooks.captureArmed.store (on && ! takes);
+        updateCaptureButton();
+    };
     updateCaptureButton();
     autoBtn.setToggleState (proc.noteHooks.autoCapture.load(), juce::dontSendNotification);
     autoBtn.setTooltip ("AUTO CAPTURE: whenever the DAW plays, sections that have no notes yet are captured by themselves. "
@@ -1716,7 +1803,7 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
         { PianoRoll::Tool::Main, "MAIN" }, { PianoRoll::Tool::Center, "CENTER" }, { PianoRoll::Tool::Modulation, "MOD" },
         { PianoRoll::Tool::Drift, "DRIFT" }, { PianoRoll::Tool::Split, "SPLIT" }, { PianoRoll::Tool::Amplitude, "AMP" },
         { PianoRoll::Tool::Formant, "FORMANT" }, { PianoRoll::Tool::Transition, "TRANS" }, { PianoRoll::Tool::Draw, "DRAW" },
-        { PianoRoll::Tool::Tilt, "TILT" } };
+        { PianoRoll::Tool::Tilt, "TILT" }, { PianoRoll::Tool::Time, "TIME" } };   // TIME: timeline features
     for (auto& [t, name] : toolDefs)
     {
         tools.push_back (std::make_unique<ToolButton> (t, name));
@@ -1921,6 +2008,7 @@ NoteEditorPanel::NoteEditorPanel (PolyTuneProcessor& p) : proc (p), roll (p)
         inspector.addRow (R { { importStatus }, { -1 }, 40 });
     }
 
+    buildTimelineInspector(); // timeline features: TIMING & TAKES (tracking, takes, beat lock, clip follow, RENDER HQ)
     buildMultiInspector();   // Phase 3 multi-track: MIDI GUIDE, CHORD TRACK, LINK, MATCH TO LEAD, BATCH
 
     header ("EXPORT (drag a tile into the DAW, or click to save)");
@@ -1966,6 +2054,7 @@ NoteEditorPanel::~NoteEditorPanel()
 {
     playTimer.stopTimer();
     roll.onViewChanged = nullptr;
+    timeline.reset(); // timeline features: its attachments and take lane refer to controls and the roll
     multi.reset();   // Phase 3: its attachments and chord lane refer to buttons and the roll, which are destroyed before it
     if (proc.isPreviewLooping()) proc.stopPreview();
     transitionAtt.reset();
@@ -2103,7 +2192,7 @@ juce::StringArray NoteEditorPanel::exportFiles (Export kind)
         case Export::SelectionWav:
         {
             double t0 = 0.0, t1 = 0.0;
-            if (! roll.selectionRange (t0, t1)) break;
+            if (! roll.selectionRange (t0, t1, true)) break;
             const juce::File f = folder.getChildFile ("PolyTune render " + stamp + ".wav");
             if (proc.exportWav (juce::jmax (0.0, t0 - 0.05), t1 + 0.1, f)) out.add (f.getFullPathName());
             break;
@@ -2143,7 +2232,7 @@ void NoteEditorPanel::showExportMenu()
             bool ok = false;
             if (r == 1) ok = s.proc.exportMidi (f.withFileExtension ("mid"), ids, s.bendB->getToggleState());
             else if (r == 2 || r == 3) ok = ! s.proc.exportNotesAudio (f, ids, r == 3).isEmpty();
-            else if (r == 4) { double t0, t1; ok = s.roll.selectionRange (t0, t1) && s.proc.exportWav (juce::jmax (0.0, t0 - 0.05), t1 + 0.1, f.withFileExtension ("wav")); }
+            else if (r == 4) { double t0, t1; ok = s.roll.selectionRange (t0, t1, true) && s.proc.exportWav (juce::jmax (0.0, t0 - 0.05), t1 + 0.1, f.withFileExtension ("wav")); }
             s.importStatus->setText (ok ? "Exported to " + f.getFullPathName() : juce::String ("Export failed (nothing to export?)"), juce::dontSendNotification);
         });
     });
@@ -2164,7 +2253,8 @@ void NoteEditorPanel::updatePlayButton()
 
 void NoteEditorPanel::updateCaptureButton()
 {
-    captureBtn.setButtonText (captureBtn.getToggleState() ? "CAPTURING..." : "CAPTURE");
+    const bool takes = proc.newTakeMode.load();   // timeline features (D9): NEW TAKES mode
+    captureBtn.setButtonText (captureBtn.getToggleState() ? (takes ? "NEW TAKE..." : "CAPTURING...") : (takes ? "CAPTURE TAKE" : "CAPTURE"));
 }
 
 void NoteEditorPanel::paint (juce::Graphics&) {}
@@ -2216,7 +2306,7 @@ void NoteEditorPanel::resized()
     put (row1, followBtn, 74);
     put (row1, fitBtn, 42);
 
-    const int tw = juce::jlimit (44, 58, (row2.getWidth() - 470) / 10);
+    const int tw = juce::jlimit (40, 58, (row2.getWidth() - 470) / (int) tools.size());   // timeline features: 11 tools
     for (auto& t : tools) t->setBounds (row2.removeFromLeft (tw).reduced (1, 0));
     row2.removeFromLeft (8);
     auto put2 = [] (juce::Rectangle<int>& row, juce::Component& c, int w) { c.setBounds (row.removeFromLeft (w).reduced (3, 6)); };
@@ -2231,5 +2321,6 @@ void NoteEditorPanel::resized()
     inspectorView.setBounds (side);
     inspector.setSize (side.getWidth() - inspectorView.getScrollBarThickness(), inspector.contentHeight());
     layoutChordLane (area);   // Phase 3 (C8): the chord lane above the notes
+    layoutTakeLane (area);    // timeline features (D9): the take lane below the notes
     roll.setBounds (area.reduced (0, 4));
 }

@@ -7,6 +7,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "../../src/plugin/PluginEditor.h"
 #include "../../src/plugin/NoteEditor.h"
+#include "../../src/plugin/TimelineUi.h"
 #include <cstdio>
 #include <functional>
 
@@ -713,7 +714,179 @@ int main()
     return failures == 0 ? 0 : 1;
 }
 
+// A left-button mouse event on component c at pos (pressed at down).
+static juce::MouseEvent mouseAt (juce::Component& c, juce::Point<float> pos, juce::Point<float> down, bool dragged, int clicks = 1)
+{
+    const auto now = juce::Time::getCurrentTime();
+    return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), pos, juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier),
+                             juce::MouseInputSource::defaultPressure, 0.0f, 0.0f, 0.0f, 0.0f, &c, &c, now, down, now, clicks, dragged);
+}
+
+// A drag on the roll from a to b (screen-free: the handlers are called directly).
+static void dragRoll (PianoRoll& roll, juce::Point<float> a, juce::Point<float> b)
+{
+    roll.mouseDown (mouseAt (roll, a, a, false));
+    roll.mouseDrag (mouseAt (roll, a + (b - a) * 0.5f, a, true));
+    roll.mouseDrag (mouseAt (roll, b, a, true));
+    roll.mouseUp (mouseAt (roll, b, a, true));
+}
+
 static void testUi (const CheckFn& check, const juce::File& out)
 {
-    juce::ignoreUnused (check, out);
+    std::printf ("\n[UI: TIME tool, take lane, TIMING & TAKES]\n");
+    const juce::File folder = out.getChildFile ("audio_tl_ui");
+    folder.deleteRecursively();
+    TLPlayHead ph;
+    auto p = makeProc (ph, 0, folder);
+    // three detached notes, then a second take of the first two
+    const Sig take1 = [] (double t) { return toneAt (t, 1.0, 1.6, 60.0) + toneAt (t, 2.0, 2.6, 64.0) + toneAt (t, 3.0, 3.6, 67.0); };
+    const Sig take2 = [] (double t) { return toneAt (t, 1.0, 1.6, 62.0) + toneAt (t, 2.0, 2.6, 65.0); };
+    runPass (*p, ph, 0.5, 4.0, take1);
+    p->newTakeMode = true;
+    p->takeArmed = true;
+    stopAt (*p, ph, 0.5);
+    runPass (*p, ph, 0.5, 2.9, take2);
+    stopAt (*p, ph, 2.9);
+    p->takeArmed = false;
+    p->newTakeMode = false;
+    check (waitFor (*p, [&] { return ! p->isTakeBusy(); }), "UI: the second take was analysed");
+    uint32_t idB = 0, idC = 0, takeOld = 0;
+    double bStart = 0, bEnd = 0, cStart = 0, cEnd = 0;
+    {
+        std::lock_guard<std::mutex> l (p->sessionMutex);
+        auto& s = p->noteHooks.session();
+        if (const auto* n = noteNear (s, 2.0)) { idB = n->id; bStart = n->start; bEnd = n->end; }
+        if (const auto* n = noteNear (s, 3.0)) { idC = n->id; cStart = n->start; cEnd = n->end; }
+        for (const auto& k : p->takeBank.takes) if (k.t0 <= 1.2 && k.t1 >= 1.4 && (p->takeBank.sectionAt (1.3) == nullptr || p->takeBank.sectionAt (1.3)->take != k.id)) takeOld = k.id;
+    }
+    check (idB != 0 && idC != 0 && takeOld != 0, "UI: notes at 2 s and 3 s, an earlier take at 1.3 s");
+    if (idB == 0 || idC == 0) return;
+
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+    ed->setSize (1280, 800);
+    for (auto* c : ed->getChildren())
+        if (auto* b = dynamic_cast<juce::TextButton*> (c))
+            if (b->getButtonText() == "NOTE EDITOR") { b->setToggleState (true, juce::dontSendNotification); if (b->onClick) b->onClick(); }
+    NoteEditorPanel* np = nullptr;
+    for (auto* c : ed->getChildren()) if (auto* x = dynamic_cast<NoteEditorPanel*> (c)) np = x;
+    check (np != nullptr, "UI: note editor panel");
+    if (np == nullptr) return;
+    auto findButton = [np] (const juce::String& text) -> juce::Button*
+    {
+        for (auto* c : np->getChildren()) if (auto* b = dynamic_cast<juce::Button*> (c)) if (b->getButtonText() == text) return b;
+        return nullptr;
+    };
+    auto& roll = np->pianoRoll();
+    auto& tl = np->timelineUi();
+    np->pollTimeline();
+    roll.zoomToFit();
+    check (np->takeLane().isVisible() && np->takeLane().getHeight() > 10, "UI: the TAKES lane is shown when there are takes");
+
+    // ---- TIME tool: key I, drag the middle of note B by +0.2 s ----
+    roll.keyPressed (juce::KeyPress ('i', 0, 'i'));
+    check (roll.tool == PianoRoll::Tool::Time, "UI: key I selects the TIME tool");
+    const float pps = (float) roll.pixelsPerSecond();
+    auto rb = roll.noteRect (idB);
+    dragRoll (roll, rb.getCentre(), rb.getCentre() + juce::Point<float> (0.2f * pps, 0.0f));
+    auto noteOf = [&] (uint32_t id) { std::lock_guard<std::mutex> l (p->sessionMutex); return *p->noteHooks.session().findNote (id); };
+    const auto nb = noteOf (idB);
+    const double tolT = 1.5 / pps;
+    std::printf ("  TIME move: note B %.3f-%.3f -> heard %.3f-%.3f (wanted +0.200 s; 1 px = %.4f s)\n", bStart, bEnd, nb.outStart(), nb.outEnd(), 1.0 / pps);
+    check (std::abs (nb.outStart() - (bStart + 0.2)) < tolT && std::abs ((nb.outEnd() - nb.outStart()) - (bEnd - bStart)) < 1e-6,
+           "UI: dragging a note's middle with TIME moves it (+0.2 s), length kept");
+    check (p->storePlanRegions() >= 1, "UI: the moved note plays from the stored audio right after the drag");
+    // the blob is drawn where the note is heard
+    const auto rb2 = roll.noteRect (idB);
+    check (std::abs ((rb2.getX() - rb.getX()) - 0.2f * pps) < 2.0f, "UI: the blob is drawn at its new time");
+
+    // ---- end edge of note C: +0.3 s (a stretch) ----
+    const auto rc = roll.noteRect (idC);
+    const juce::Point<float> edge (rc.getRight() - 2.0f, rc.getCentreY());
+    dragRoll (roll, edge, edge + juce::Point<float> (0.3f * pps, 0.0f));
+    const auto nc = noteOf (idC);
+    std::printf ("  TIME end edge: note C %.3f-%.3f -> heard %.3f-%.3f (x%.3f)\n", cStart, cEnd, nc.outStart(), nc.outEnd(), (nc.outEnd() - nc.outStart()) / (cEnd - cStart));
+    check (std::abs (nc.outStart() - cStart) < 1e-6 && std::abs (nc.outEnd() - (cEnd + 0.3)) < tolT, "UI: dragging the end edge stretches the note (+0.3 s), start kept");
+
+    // ---- UNDO / REDO of the stretch ----
+    auto* undoB = findButton ("UNDO");
+    auto* redoB = findButton ("REDO");
+    if (undoB && undoB->onClick) undoB->onClick();
+    const bool undone = ! noteOf (idC).isTimed() && noteOf (idB).isTimed();
+    if (redoB && redoB->onClick) redoB->onClick();
+    check (undoB && redoB && undone && std::abs (noteOf (idC).outEnd() - nc.outEnd()) < 1e-9, "UI: UNDO / REDO a TIME edit");
+
+    // ---- screenshots: full and minimum size, inspector scrolled to TIMING & TAKES ----
+    roll.setSelection ({ idB });
+    roll.zoomToFit();
+    np->pollTimeline();
+    auto scrollToTiming = [np]
+    {
+        for (auto* c : np->getChildren())
+            if (auto* vp = dynamic_cast<juce::Viewport*> (c))
+                if (auto* content = vp->getViewedComponent())
+                    for (auto* k : content->getChildren())
+                        if (auto* lb = dynamic_cast<juce::Label*> (k))
+                            if (lb->getText() == "TIMING & TAKES") vp->setViewPosition (0, lb->getY() - 4);
+    };
+    scrollToTiming();
+    snapshot (*ed, out.getChildFile ("timeline_ui_full.png"));
+    ed->setSize (1080, 680);   // the editor's minimum size
+    roll.zoomToFit();
+    scrollToTiming();
+    snapshot (*ed, out.getChildFile ("timeline_ui_min.png"));
+    check (np->takeLane().getWidth() > 300 && roll.getHeight() > 200, "UI: the take lane and the roll fit at the minimum size");
+    ed->setSize (1280, 800);
+
+    // ---- double-click with TIME resets the note ----
+    const auto rb3 = roll.noteRect (idB);
+    roll.mouseDoubleClick (mouseAt (roll, rb3.getCentre(), rb3.getCentre(), false, 2));
+    check (! noteOf (idB).isTimed() && noteOf (idC).isTimed(), "UI: double-click with TIME resets that note's timing only");
+    // RESET TIMING (nothing selected = all)
+    roll.setSelection ({});
+    if (tl.resetTiming->onClick) tl.resetTiming->onClick();
+    check (! noteOf (idC).isTimed(), "UI: RESET TIMING resets every note");
+
+    // ---- TRACKING combo is the parameter ----
+    tl.tracking->setSelectedId (3, juce::sendNotificationSync);
+    const float trk = p->apvts.getRawParameterValue ("tracking")->load();
+    tl.tracking->setSelectedId (1, juce::sendNotificationSync);
+    check (std::abs (trk - 2.0f) < 1e-6f && p->apvts.getRawParameterValue ("tracking")->load() < 0.5f, "UI: the TRACKING menu sets the parameter (Dry, then Off)");
+    tl.hq->setToggleState (true, juce::sendNotificationSync);
+    check (p->hqExport.load(), "UI: RENDER HQ sets the HQ export");
+    tl.hq->setToggleState (false, juce::sendNotificationSync);
+
+    // ---- NEW TAKES: CAPTURE arms a take, not a re-capture ----
+    tl.newTakes->setToggleState (true, juce::sendNotificationSync);
+    auto* capB = findButton ("CAPTURE TAKE");
+    bool armedTake = false, notRecapture = false;
+    if (capB != nullptr) { capB->setToggleState (true, juce::sendNotificationSync); armedTake = p->takeArmed.load(); notRecapture = ! p->noteHooks.captureArmed.load(); }
+    const bool label = capB != nullptr && capB->getButtonText() == "NEW TAKE...";
+    if (capB != nullptr) capB->setToggleState (false, juce::sendNotificationSync);
+    check (capB != nullptr && armedTake && notRecapture && label && ! p->takeArmed.load(), "UI: in NEW TAKES mode CAPTURE records a take (NEW TAKE...), not a re-capture");
+    tl.newTakes->setToggleState (false, juce::sendNotificationSync);
+    check (findButton ("CAPTURE") != nullptr, "UI: NEW TAKES off: the button is CAPTURE again");
+
+    // ---- the take lane's menu chooses a take; UNDO falls back to the material step ----
+    auto& lane = np->takeLane();
+    roll.setSelection ({});
+    auto menu = lane.menuAt (1.3);
+    uint32_t before = 0;
+    { std::lock_guard<std::mutex> l (p->sessionMutex); if (const auto* s = p->takeBank.sectionAt (1.3)) before = s->take; }
+    check (menu.getNumItems() >= 2, "UI: the take lane lists the takes at 1.3 s (" + juce::String (menu.getNumItems()) + " items)");
+    const bool chosen = lane.applyMenu (1000 + (int) takeOld, 1.3);
+    uint32_t after = 0; bool locked = false;
+    { std::lock_guard<std::mutex> l (p->sessionMutex); if (const auto* s = p->takeBank.sectionAt (1.3)) { after = s->take; locked = s->locked; } }
+    check (chosen && after == takeOld && locked, "UI: choosing a take in the lane plays it for that section");
+    lane.repaint();
+    snapshot (*ed, out.getChildFile ("timeline_ui_take_chosen.png"));
+    check (roll.canUndo(), "UI: UNDO is available for the take choice");
+    if (undoB && undoB->onClick) undoB->onClick();
+    uint32_t undoneTo = 0;
+    { std::lock_guard<std::mutex> l (p->sessionMutex); if (const auto* s = p->takeBank.sectionAt (1.3)) undoneTo = s->take; }
+    check (undoneTo == before, "UI: UNDO (with no note edit left) undoes the take choice");
+    if (redoB && redoB->onClick) redoB->onClick();
+    { std::lock_guard<std::mutex> l (p->sessionMutex); if (const auto* s = p->takeBank.sectionAt (1.3)) after = s->take; }
+    check (after == takeOld, "UI: REDO chooses it again");
+    ed.reset();   // the attachments go before their controls (no crash)
+    check (true, "UI: the editor closes cleanly");
 }

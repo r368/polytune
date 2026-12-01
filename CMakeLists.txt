@@ -52,7 +52,8 @@ target_sources(PolyTune PRIVATE
     src/plugin/PluginEditor.cpp
     # Phase 3 multi-track (MIDI guide, chord track, LINK, match to lead, batch)
     src/plugin/PluginProcessorMulti.cpp
-    src/plugin/MultiTrackUi.cpp)
+    src/plugin/MultiTrackUi.cpp
+    src/plugin/TimelineUi.cpp)
 
 target_include_directories(PolyTune PRIVATE src src/dsp)
 

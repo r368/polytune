@@ -15,7 +15,7 @@ class PianoRoll : public juce::Component, private juce::Timer
 {
 public:
     // Tool box (keys 1-9, 0 in this order).
-    enum class Tool { Main, Center, Modulation, Drift, Split, Amplitude, Formant, Transition, Draw, Tilt };
+    enum class Tool { Main, Center, Modulation, Drift, Split, Amplitude, Formant, Transition, Draw, Tilt, Time };   // Time: key I (timeline features)
 
     explicit PianoRoll (PolyTuneProcessor& p);
 
@@ -75,7 +75,7 @@ public:
 
     // The selected notes (all notes if none), time ordered; and their time range.
     std::vector<uint32_t> selectedOrAll() const;
-    bool selectionRange (double& t0, double& t1) const;
+    bool selectionRange (double& t0, double& t1, bool heard = false) const;   // heard: + timing edits (timeline features)
     const std::set<uint32_t>& selected() const { return selection; }
     void setSelection (const std::set<uint32_t>& ids) { selection = ids; repaint(); if (onSelectionChanged) onSelectionChanged(); }
 
@@ -112,8 +112,22 @@ public:
     std::set<uint64_t> hiddenPeers;        // C7: linked tracks (LinkNode ids) not drawn
     std::function<void()> onViewChanged;   // the chord lane follows the view
     // ---- end Phase 3 multi-track ----
+    // ---- Timeline features (TimelineUi.cpp): TIME tool (D1) ----
+    void resetTimingSelection();           // the selected notes (all if none) back to where they were sung
+    std::function<void()> onTimingChanged; // after a TIME tool edit
+    juce::Rectangle<float> noteRect (uint32_t id);   // where the note's blob is drawn (empty if unknown; tests)
+    // ---- end timeline features ----
 
 private:
+    // ---- Timeline features (TimelineUi.cpp): TIME tool drag ----
+    bool timeMouseDown (const juce::MouseEvent&, uint32_t hit);
+    void timeMouseDrag (const juce::MouseEvent&);
+    void timeMouseUp();
+    int timeEdge = 0;                      // -1 start edge, 1 end edge, 0 move
+    uint32_t timeId = 0;
+    double timeGrabOut = 0.0, timeOrigStart = 0.0, timeOrigEnd = 0.0;
+    std::map<uint32_t, std::pair<double, double>> timeOrigMove;   // out start / end of each selected note when a move began
+    // ---- end timeline features ----
     // ---- Phase 3 multi-track (MultiTrackUi.cpp) ----
     void paintPeerUnderlay (juce::Graphics&, double t0, double t1);   // C7, caller holds the session lock
     void paintGuideOverlay (juce::Graphics&, double t0, double t1);   // C5
@@ -150,7 +164,7 @@ private:
     static constexpr float keysW = 46.0f;
     static constexpr float rulerH = 18.0f;
 
-    enum class Drag { None, Move, Rubber, Pan, Scale, Tool } drag = Drag::None;
+    enum class Drag { None, Move, Rubber, Pan, Scale, Tool, Time } drag = Drag::None;   // Time: timeline features
     juce::Point<float> dragStart;
     std::map<uint32_t, float> dragOrig;
     std::map<uint32_t, polytune::notes::NoteFx> dragFx;
@@ -209,6 +223,7 @@ private:
 };
 
 class ChordLane;   // Phase 3 (C8), MultiTrackUi.h
+class TakeLane;    // timeline features (D9), TimelineUi.h
 
 class NoteEditorPanel : public juce::Component, public juce::FileDragAndDropTarget
 {
@@ -228,6 +243,18 @@ private:
     bool dropIsMidi = false;
 public:
     // ---- end Phase 3 multi-track ----
+    // ---- Timeline features (TimelineUi.cpp): TIMING & TAKES inspector, take lane ----
+    struct TimelineUi;
+    TimelineUi& timelineUi() { return *timeline; }
+    TakeLane& takeLane();
+    void pollTimeline();                              // the panel's 10 Hz timer (public for tests)
+private:
+    struct TimelineUiDeleter { void operator() (TimelineUi*) const; };
+    std::unique_ptr<TimelineUi, TimelineUiDeleter> timeline;
+    void buildTimelineInspector();
+    void layoutTakeLane (juce::Rectangle<int>& area);
+public:
+    // ---- end timeline features ----
 
     explicit NoteEditorPanel (PolyTuneProcessor& p);
     ~NoteEditorPanel() override;
