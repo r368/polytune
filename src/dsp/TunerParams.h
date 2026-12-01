@@ -24,6 +24,13 @@ struct PitchHooks
     // then uses it instead of targetMidiFor() (amount/humanize do not apply to it, but
     // retune smoothing does, using manualRetuneMs).
     virtual bool overrideTarget (double time, float detectedMidi, float& targetMidi) const { (void) time; (void) detectedMidi; (void) targetMidi; return false; }
+    // Per-note extras from the editor (Melodyne-style formant and amplitude tools). Called by
+    // the engines for the same (time, detectedMidi) after overrideTarget(), whether or not the
+    // pitch was overridden. Return true and fill the outputs when a note with extras covers
+    // this time: formantSemis is ADDED to TunerParams::formantShiftSemis for that voice, and
+    // gainLin multiplies that voice's output (1 = unchanged; it already includes fades).
+    virtual bool noteExtras (double time, float detectedMidi, float& formantSemis, float& gainLin) const
+    { (void) time; (void) detectedMidi; (void) formantSemis; (void) gainLin; return false; }
 };
 
 struct TunerParams
